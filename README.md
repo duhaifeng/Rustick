@@ -10,16 +10,32 @@
 - 自动保存；重启恢复上次打开的便签
 - 数据模型预留 `revision` / 软删除，便于二期同步
 
-## 构建与运行
+## 开发
+
+使用稳定版 Rust。Debian / Ubuntu 开发机建议安装：
 
 ```bash
-cargo run -p rustick-app
-# 或
-cargo build -p rustick-app --release
-./target/release/rustick
+sudo apt-get install build-essential pkg-config libgtk-3-dev libayatana-appindicator3-dev libxdo-dev
 ```
 
-依赖：Rust 1.70+。Linux 托盘通常需要 StatusNotifier / AppIndicator 相关库；若托盘不可用，应用会自动打开管理器窗口。
+桌面需可用的 OpenGL 驱动、中文字体（推荐 `fonts-noto-cjk`）以及系统文件选择器（`xdg-desktop-portal`）。macOS 需 Xcode Command Line Tools。
+
+```bash
+cargo test --workspace --locked
+./restart.sh                 # 调试构建并启动
+./restart.sh --release       # 发布构建并启动
+RUSTICK_X11=1 ./restart.sh --release   # 强制 X11（GNOME Wayland 下给 wmctrl 用）
+```
+
+若托盘不可用，应用会自动打开管理器窗口。
+
+GUI 冒烟（无需鼠标注入）：
+
+```bash
+./scripts/gui-smoke-actions.sh    # 应用内 RUSTICK_SMOKE_ACTIONS
+./scripts/gui-smoke-xdotool.sh    # 窗口映射/激活/移动
+./scripts/ensure-ydotool.sh       # 配置/拉起 ydotoold（需 input 组）
+```
 
 ## 数据目录
 
@@ -31,12 +47,22 @@ cargo build -p rustick-app --release
 
 内含 `rustick.db` 与 `attachments/`。
 
+## 打包
+
+```bash
+./package-deb.sh  # Linux amd64 的 .deb；其他系统需 Docker
+./package-mac.sh  # macOS，生成本机架构的 app 和 zip
+```
+
+产物在 `dist/`。Debian 包名与命令均为 `rustick`。macOS 脚本仅使用本机临时签名，不包含公证。图标在 `packaging/icon.png`。
+
 ## 仓库结构
 
 ```
 crates/rustick-core   # 模型与 NoteStore trait
 crates/rustick-store  # SQLite + 附件文件
 crates/rustick-app    # egui UI / 托盘 / 多窗口
+packaging/            # 图标等打包资源
 ```
 
 设计文档：[`docs/superpowers/specs/2026-12-21-rustick-design.md`](docs/superpowers/specs/2026-12-21-rustick-design.md)

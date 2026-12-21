@@ -17,7 +17,9 @@ chrono = { workspace = true }
 eframe = { workspace = true }
 egui = { workspace = true }
 image = { workspace = true }
-parking_lot = { workspace = true }
 rfd = { workspace = true }
 tray-icon = { workspace = true }
 uuid = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"

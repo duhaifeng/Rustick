@@ -28,4 +28,3 @@ egui = "0.31"
 tray-icon = "0.19"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 rfd = "0.15"
-parking_lot = "0.12"

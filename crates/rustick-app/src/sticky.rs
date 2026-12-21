@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use egui::{self, Color32, RichText, Sense, Ui, Vec2, ViewportBuilder, ViewportCommand, ViewportId};
-use parking_lot::Mutex;
+use egui::{
+    self, Color32, CornerRadius, FontId, Frame, Margin, RichText, Sense, Shadow, Stroke, Ui, Vec2,
+    ViewportBuilder, ViewportCommand, ViewportId,
+};
 use rustick_core::{Note, NoteColor, NoteStore, WindowState, MAX_OPACITY, MIN_OPACITY};
 use rustick_store::SqliteStore;
 use uuid::Uuid;
@@ -17,194 +18,287 @@ pub struct StickyUiState {
     pub last_edit: Option<Instant>,
     pub error: Option<String>,
     pub textures: HashMap<Uuid, egui::TextureHandle>,
+    pub cached_win: WindowState,
 }
 
 impl StickyUiState {
     pub fn from_note(note: Note) -> Self {
+        let id = note.id;
         Self {
             note,
             dirty: false,
             last_edit: None,
             error: None,
             textures: HashMap::new(),
+            cached_win: WindowState::default_for(id),
         }
     }
 }
 
+pub fn paper_rgb(color: NoteColor) -> (u8, u8, u8) {
+    match color {
+        NoteColor::Yellow => (255, 241, 118),
+        NoteColor::Blue => (129, 212, 250),
+        NoteColor::Pink => (244, 143, 177),
+        NoteColor::Green => (174, 213, 129),
+        NoteColor::Gray => (224, 224, 224),
+    }
+}
+
 pub fn color_to_egui(color: NoteColor, opacity: f32) -> Color32 {
-    let (r, g, b) = match color {
-        NoteColor::Yellow => (255, 244, 140),
-        NoteColor::Blue => (170, 210, 255),
-        NoteColor::Pink => (255, 190, 210),
-        NoteColor::Green => (180, 230, 180),
-        NoteColor::Gray => (210, 210, 210),
-    };
+    let (r, g, b) = paper_rgb(color);
     let a = (opacity.clamp(MIN_OPACITY, MAX_OPACITY) * 255.0) as u8;
     Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
+fn ink_on(color: NoteColor) -> Color32 {
+    match color {
+        NoteColor::Yellow | NoteColor::Green | NoteColor::Gray => Color32::from_rgb(45, 42, 36),
+        NoteColor::Blue => Color32::from_rgb(20, 50, 80),
+        NoteColor::Pink => Color32::from_rgb(70, 20, 40),
+    }
+}
+
+fn bar_tint(color: NoteColor) -> Color32 {
+    let (r, g, b) = paper_rgb(color);
+    Color32::from_rgba_unmultiplied(
+        r.saturating_sub(28),
+        g.saturating_sub(28),
+        b.saturating_sub(28),
+        255,
+    )
+}
+
 pub fn show_sticky_viewport(
     ctx: &egui::Context,
-    store: &Arc<Mutex<SqliteStore>>,
+    store: &SqliteStore,
     state: &mut StickyUiState,
     actions: &mut Vec<AppAction>,
 ) {
     let id = state.note.id;
     let viewport_id = ViewportId::from_hash_of(("sticky", id));
     let title = if state.note.title.trim().is_empty() {
-        "Untitled".to_string()
+        "便签".to_string()
     } else {
         state.note.title.clone()
     };
 
-    let ws = store
-        .lock()
-        .get_window_state(id)
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| WindowState::default_for(id));
     let height = if state.note.collapsed {
-        48.0
+        40.0
     } else {
-        ws.height.max(120.0)
+        state.cached_win.height.max(160.0)
     };
     let mut builder = ViewportBuilder::default()
         .with_title(format!("Rustick — {title}"))
-        .with_decorations(true)
+        .with_app_id("dev.rustick.notes")
+        .with_decorations(false)
         .with_resizable(true)
-        .with_inner_size([ws.width.max(200.0), height])
-        .with_position([ws.pos_x, ws.pos_y]);
+        .with_transparent(true)
+        .with_taskbar(false)
+        .with_inner_size([state.cached_win.width.max(220.0), height])
+        .with_min_inner_size([180.0, 40.0]);
     if state.note.pinned {
         builder = builder.with_always_on_top();
     }
 
     let mut close_requested = false;
+    let ink = ink_on(state.note.color);
+    let paper = color_to_egui(state.note.color, state.note.opacity);
+    let bar = bar_tint(state.note.color);
+
     ctx.show_viewport_immediate(viewport_id, builder, |ctx, _class| {
         if ctx.input(|i| i.viewport().close_requested()) {
             close_requested = true;
         }
 
-        let bg = color_to_egui(state.note.color, state.note.opacity);
-        let mut frame = egui::Frame::central_panel(&ctx.style());
-        frame.fill = bg;
+        let frame = Frame::new()
+            .fill(paper)
+            .stroke(Stroke::new(1.0_f32, Color32::from_black_alpha(30)))
+            .corner_radius(CornerRadius::same(10))
+            .shadow(Shadow {
+                offset: [0, 6],
+                blur: 18,
+                spread: 0,
+                color: Color32::from_black_alpha(40),
+            })
+            .inner_margin(Margin::ZERO);
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let title_edit = ui.add(
-                    egui::TextEdit::singleline(&mut state.note.title)
-                        .desired_width(120.0)
-                        .hint_text("Title"),
-                );
-                if title_edit.changed() {
-                    mark_dirty(state);
-                }
+            // Title bar (drag area)
+            let bar_h = 36.0;
+            let (bar_rect, bar_resp) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), bar_h), Sense::click_and_drag());
+            ui.painter().rect_filled(
+                bar_rect,
+                CornerRadius {
+                    nw: 10,
+                    ne: 10,
+                    sw: 0,
+                    se: 0,
+                },
+                bar,
+            );
+            if bar_resp.dragged() {
+                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+            }
+            if bar_resp.double_clicked() {
+                state.note.collapsed = !state.note.collapsed;
+                mark_dirty(state);
+                let h = if state.note.collapsed { 40.0 } else { 240.0 };
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
+                    state.cached_win.width.max(220.0),
+                    h,
+                )));
+            }
 
-                ui.menu_button("Color", |ui| {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(bar_rect), |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.add_space(8.0);
+                    // Color dots
                     for c in NoteColor::ALL {
-                        if ui
-                            .selectable_label(state.note.color == c, c.label())
-                            .clicked()
-                        {
+                        let (cr, cg, cb) = paper_rgb(c);
+                        let selected = state.note.color == c;
+                        let size = if selected { 14.0 } else { 12.0 };
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+                        ui.painter().circle_filled(
+                            rect.center(),
+                            size * 0.45,
+                            Color32::from_rgb(cr, cg, cb),
+                        );
+                        if selected {
+                            ui.painter().circle_stroke(
+                                rect.center(),
+                                size * 0.45,
+                                Stroke::new(1.5_f32, ink),
+                            );
+                        }
+                        if resp.clicked() {
                             state.note.color = c;
                             mark_dirty(state);
-                            ui.close_menu();
                         }
+                        resp.on_hover_text(c.label());
                     }
-                });
 
-                if ui
-                    .selectable_label(state.note.pinned, "Pin")
-                    .on_hover_text("Always on top (best effort)")
-                    .clicked()
-                {
-                    state.note.pinned = !state.note.pinned;
-                    mark_dirty(state);
-                    ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if state.note.pinned {
-                        egui::WindowLevel::AlwaysOnTop
-                    } else {
-                        egui::WindowLevel::Normal
-                    }));
-                }
-
-                if ui
-                    .selectable_label(state.note.collapsed, "Fold")
-                    .clicked()
-                {
-                    state.note.collapsed = !state.note.collapsed;
-                    mark_dirty(state);
-                    let h = if state.note.collapsed { 48.0 } else { 240.0 };
-                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(280.0, h)));
-                }
-
-                let before_opacity = state.note.opacity;
-                let opacity_resp = ui.add(
-                    egui::Slider::new(&mut state.note.opacity, MIN_OPACITY..=MAX_OPACITY)
-                        .show_value(false)
-                        .text("α"),
-                );
-                if opacity_resp.changed() || opacity_resp.drag_stopped() {
-                    let o = state.note.opacity;
-                    state.note.set_opacity(o);
-                    if (state.note.opacity - before_opacity).abs() > f32::EPSILON {
+                    ui.add_space(6.0);
+                    let title_w = (ui.available_width() - 110.0).max(60.0);
+                    let title_edit = egui::TextEdit::singleline(&mut state.note.title)
+                        .desired_width(title_w)
+                        .frame(false)
+                        .text_color(ink)
+                        .hint_text("标题");
+                    if ui.add(title_edit).changed() {
                         mark_dirty(state);
                     }
-                }
 
-                if ui.button("Hide").clicked() {
-                    close_requested = true;
-                }
-
-                ui.menu_button("⋯", |ui| {
-                    if ui.button("Delete note").clicked() {
-                        actions.push(AppAction::DeleteNote(id));
-                        ui.close_menu();
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(6.0);
+                        if icon_btn(ui, "×", ink, "关闭窗口（不删除）").clicked() {
+                            close_requested = true;
+                        }
+                        if icon_btn(
+                            ui,
+                            if state.note.collapsed { "▢" } else { "–" },
+                            ink,
+                            "折叠 / 展开",
+                        )
+                        .clicked()
+                        {
+                            state.note.collapsed = !state.note.collapsed;
+                            mark_dirty(state);
+                            let h = if state.note.collapsed { 40.0 } else { 240.0 };
+                            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
+                                state.cached_win.width.max(220.0),
+                                h,
+                            )));
+                        }
+                        let pin_label = if state.note.pinned { "📌" } else { "📍" };
+                        if icon_btn(ui, pin_label, ink, "置顶").clicked() {
+                            state.note.pinned = !state.note.pinned;
+                            mark_dirty(state);
+                            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
+                                if state.note.pinned {
+                                    egui::WindowLevel::AlwaysOnTop
+                                } else {
+                                    egui::WindowLevel::Normal
+                                },
+                            ));
+                        }
+                        ui.menu_button(RichText::new("⋯").color(ink), |ui| {
+                            ui.set_min_width(120.0);
+                            if ui.button("插入图片").clicked() {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("Image", &["png", "jpg", "jpeg", "gif", "webp"])
+                                    .pick_file()
+                                {
+                                    match attach_image(store, &mut state.note, &path) {
+                                        Ok(()) => {
+                                            state.error = None;
+                                            mark_dirty(state);
+                                        }
+                                        Err(e) => state.error = Some(e),
+                                    }
+                                }
+                                ui.close_menu();
+                            }
+                            if ui.button("加粗标记").clicked() {
+                                wrap_selection_or_insert(&mut state.note.body, "**", "**");
+                                mark_dirty(state);
+                                ui.close_menu();
+                            }
+                            if ui.button("列表标记").clicked() {
+                                state.note.body.push_str("\n- ");
+                                mark_dirty(state);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            ui.label("透明度");
+                            let before = state.note.opacity;
+                            if ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut state.note.opacity,
+                                        MIN_OPACITY..=MAX_OPACITY,
+                                    )
+                                    .show_value(false),
+                                )
+                                .changed()
+                            {
+                                let o = state.note.opacity;
+                                state.note.set_opacity(o);
+                                if (state.note.opacity - before).abs() > f32::EPSILON {
+                                    mark_dirty(state);
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("删除便签").clicked() {
+                                actions.push(AppAction::DeleteNote(id));
+                                ui.close_menu();
+                            }
+                        });
+                    });
                 });
             });
 
             if let Some(err) = &state.error {
-                ui.colored_label(Color32::DARK_RED, err);
+                ui.colored_label(Color32::from_rgb(160, 30, 30), err);
             }
 
             if !state.note.collapsed {
-                ui.horizontal(|ui| {
-                    if ui.button("B").on_hover_text("Bold").clicked() {
-                        wrap_selection_or_insert(&mut state.note.body, "**", "**");
-                        mark_dirty(state);
-                    }
-                    if ui.button("List").clicked() {
-                        state.note.body.push_str("\n- ");
-                        mark_dirty(state);
-                    }
-                    if ui.button("Image").clicked() {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Image", &["png", "jpg", "jpeg", "gif", "webp"])
-                            .pick_file()
-                        {
-                            match attach_image(store, &mut state.note, &path) {
-                                Ok(()) => {
-                                    state.error = None;
-                                    mark_dirty(state);
-                                }
-                                Err(e) => state.error = Some(e),
-                            }
-                        }
-                    }
-                    if ui.button("Save").clicked() {
-                        flush_note(store, state);
-                    }
-                });
-
+                ui.add_space(4.0);
+                let edit_h = (ui.available_height() - 8.0).max(80.0);
                 let edit = ui.add_sized(
-                    ui.available_size() - Vec2::new(0.0, 80.0),
+                    Vec2::new(ui.available_width() - 8.0, edit_h),
                     egui::TextEdit::multiline(&mut state.note.body)
+                        .frame(false)
+                        .text_color(ink)
+                        .font(FontId::proportional(15.0))
                         .desired_width(f32::INFINITY)
-                        .code_editor(),
+                        .margin(Margin::symmetric(10, 6)),
                 );
                 if edit.changed() {
                     mark_dirty(state);
                 }
 
-                // Handle file drop.
                 let dropped: Vec<egui::DroppedFile> = ctx.input(|i| i.raw.dropped_files.clone());
                 for file in dropped {
                     if let Some(path) = file.path {
@@ -218,23 +312,16 @@ pub fn show_sticky_viewport(
                     }
                 }
 
-                show_attachments(ui, ctx, store, state);
+                show_attachments(ui, ctx, store, state, ink);
             }
         });
 
-        // Apply pin on first show / when toggled.
-        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if state.note.pinned {
-            egui::WindowLevel::AlwaysOnTop
-        } else {
-            egui::WindowLevel::Normal
-        }));
     });
 
     if close_requested {
         actions.push(AppAction::HideSticky(id));
     }
 
-    // Debounced autosave.
     if state.dirty {
         let due = state
             .last_edit
@@ -246,40 +333,47 @@ pub fn show_sticky_viewport(
     }
 }
 
+fn icon_btn(ui: &mut Ui, label: &str, color: Color32, tip: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).color(color).size(14.0))
+            .frame(false)
+            .min_size(Vec2::splat(22.0)),
+    )
+    .on_hover_text(tip)
+}
+
 fn mark_dirty(state: &mut StickyUiState) {
     state.dirty = true;
     state.last_edit = Some(Instant::now());
 }
 
-pub fn flush_note(store: &Arc<Mutex<SqliteStore>>, state: &mut StickyUiState) {
+pub fn flush_note(store: &SqliteStore, state: &mut StickyUiState) {
     state.note.touch();
-    match store.lock().upsert_note(&state.note) {
+    match store.upsert_note(&state.note) {
         Ok(()) => {
             state.dirty = false;
             state.error = None;
-            let ws = store
-                .lock()
+            let mut ws = store
                 .get_window_state(state.note.id)
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| WindowState::default_for(state.note.id));
-            let mut ws = ws;
             ws.open = true;
-            let _ = store.lock().upsert_window_state(&ws);
+            state.cached_win = ws.clone();
+            let _ = store.upsert_window_state(&ws);
         }
-        Err(e) => state.error = Some(format!("Save failed: {e}")),
+        Err(e) => state.error = Some(format!("保存失败: {e}")),
     }
 }
 
 fn wrap_selection_or_insert(body: &mut String, left: &str, right: &str) {
-    // egui TextEdit selection is not easily available here; append markers.
     body.push_str(left);
-    body.push_str("text");
+    body.push_str("文本");
     body.push_str(right);
 }
 
 fn attach_image(
-    store: &Arc<Mutex<SqliteStore>>,
+    store: &SqliteStore,
     note: &mut Note,
     path: &PathBuf,
 ) -> Result<(), String> {
@@ -290,7 +384,6 @@ fn attach_image(
         .unwrap_or("image.bin")
         .to_string();
     let att = store
-        .lock()
         .add_attachment(note.id, &filename, "", &bytes)
         .map_err(|e| e.to_string())?;
     let md = Note::attachment_markdown(att.id, &filename);
@@ -305,32 +398,30 @@ fn attach_image(
 fn show_attachments(
     ui: &mut Ui,
     ctx: &egui::Context,
-    store: &Arc<Mutex<SqliteStore>>,
+    store: &SqliteStore,
     state: &mut StickyUiState,
+    ink: Color32,
 ) {
-    let attachments = match store.lock().list_attachments(state.note.id) {
-        Ok(a) => a,
-        Err(_) => return,
-    };
+    let attachments = store.list_attachments(state.note.id).unwrap_or_default();
     if attachments.is_empty() {
         return;
     }
-    ui.separator();
-    ui.label(RichText::new("Attachments").strong());
+    ui.add_space(4.0);
+    ui.label(RichText::new("附件").color(ink).small());
     ui.horizontal_wrapped(|ui| {
         for att in attachments {
-            let tex = state.textures.entry(att.id).or_insert_with(|| {
-                let path = store.lock().attachment_absolute_path(&att);
-                load_texture(ctx, &path, att.id)
-            });
-            ui.add(egui::Image::new(egui::load::SizedTexture::from_handle(tex)).max_height(64.0));
+            let path = store.attachment_absolute_path(&att);
+            let tex = state
+                .textures
+                .entry(att.id)
+                .or_insert_with(|| load_texture(ctx, &path, att.id));
+            ui.add(egui::Image::new(egui::load::SizedTexture::from_handle(tex)).max_height(56.0));
             if ui
-                .add(egui::Label::new("✕").sense(Sense::click()))
+                .add(egui::Label::new(RichText::new("✕").color(ink)).sense(Sense::click()))
                 .clicked()
             {
-                let _ = store.lock().remove_attachment(att.id);
+                let _ = store.remove_attachment(att.id);
                 state.textures.remove(&att.id);
-                // Strip markdown reference best-effort.
                 let needle = format!("attachment://{}", att.id);
                 state.note.body = state
                     .note

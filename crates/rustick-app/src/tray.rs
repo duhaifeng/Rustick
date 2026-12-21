@@ -19,6 +19,25 @@ pub struct TrayHandle {
 
 impl TrayHandle {
     pub fn try_create() -> Option<(Self, mpsc::Sender<TrayCommand>)> {
+        // tray-icon/muda on Linux require GTK; failures must not take down the app.
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(Self::try_create_inner)) {
+            Ok(result) => result,
+            Err(_) => {
+                eprintln!("Rustick: tray creation panicked; continuing without tray.");
+                None
+            }
+        }
+    }
+
+    fn try_create_inner() -> Option<(Self, mpsc::Sender<TrayCommand>)> {
+        #[cfg(target_os = "linux")]
+        {
+            if gtk::init().is_err() {
+                eprintln!("Rustick: gtk::init failed; tray disabled.");
+                return None;
+            }
+        }
+
         let (tx, rx) = mpsc::channel();
 
         let new_item = MenuItem::new("New note", true, None);
