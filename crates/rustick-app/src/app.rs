@@ -5,11 +5,11 @@ use rustick_core::{Note, NoteStore, WindowState};
 use rustick_store::SqliteStore;
 use uuid::Uuid;
 
-use crate::manager::{show_manager, ManagerState};
-use crate::sticky::{flush_note, show_sticky_viewport, StickyUiState};
+use crate::manager::{show_manager, show_settings_viewport, ManagerState};
+use crate::sticky::{flush_geometry, flush_note, show_sticky_viewport, StickyUiState};
 use crate::tray::{TrayCommand, TrayHandle};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum AppAction {
     NewNote,
     OpenSticky(Uuid),
@@ -18,6 +18,14 @@ pub enum AppAction {
     ShowAll,
     HideAll,
     OpenManager,
+    OpenSettings,
+    SetGroup(Uuid, String),
+    DeleteGroup(String),
+    RenameGroup(String, String),
+    /// 管理器预览里改标题或正文。
+    SetNoteText(Uuid, String, String),
+    ExportNotes,
+    ImportNotes,
     Quit,
 }
 
@@ -64,9 +72,8 @@ impl RustickApp {
             smoke_done: false,
         };
 
-        if app.tray.is_none() {
-            app.manager.visible = true;
-        }
+        // 每次启动都直接进入管理器。
+        app.manager.visible = true;
 
         app
     }
@@ -131,7 +138,10 @@ impl RustickApp {
             }
             eprintln!("Rustick smoke done: {action}");
         }
-        self.status = Some(format!("Smoke actions applied: {}", self.smoke_actions.join(",")));
+        self.status = Some(format!(
+            "Smoke actions applied: {}",
+            self.smoke_actions.join(",")
+        ));
     }
 
     fn restore_open_stickies(&mut self) {
@@ -194,6 +204,8 @@ impl RustickApp {
         if let Some(mut state) = self.stickies.remove(&id) {
             if state.dirty {
                 flush_note(&self.store, &mut state);
+            } else if state.geom_dirty {
+                flush_geometry(&self.store, &mut state);
             }
         }
         let mut ws = self
@@ -217,6 +229,113 @@ impl RustickApp {
         let notes = self.store.list_notes().unwrap_or_default();
         for n in notes {
             self.open_sticky(n.id);
+        }
+    }
+
+    fn rename_group(&mut self, old: String, new: String) {
+        let new = new.trim().to_string();
+        if new.is_empty() || new == old {
+            return;
+        }
+        let ids: Vec<Uuid> = self
+            .store
+            .list_notes()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|n| n.group_name == old)
+            .map(|n| n.id)
+            .collect();
+        for id in ids {
+            // rustick-app/src/app.rs RustickApp::set_group
+            self.set_group(id, new.clone());
+        }
+    }
+
+    fn set_group(&mut self, id: Uuid, group: String) {
+        if let Some(state) = self.stickies.get_mut(&id) {
+            state.note.group_name = group;
+            flush_note(&self.store, state);
+            return;
+        }
+        let Ok(Some(mut note)) = self.store.get_note(id) else {
+            return;
+        };
+        note.group_name = group;
+        note.touch();
+        if let Err(e) = self.store.upsert_note(&note) {
+            self.status = Some(format!("分组保存失败: {e}"));
+        }
+    }
+
+    fn set_note_text(&mut self, id: Uuid, title: String, body: String) {
+        if let Some(state) = self.stickies.get_mut(&id) {
+            if state.note.title == title && state.note.body == body {
+                return;
+            }
+            state.note.title = title;
+            state.note.body = body;
+            state.dirty = true;
+            state.last_edit = Some(std::time::Instant::now());
+            return;
+        }
+        // rustick-store/src/sqlite.rs NoteStore::get_note / upsert_note
+        let Ok(Some(mut note)) = self.store.get_note(id) else {
+            return;
+        };
+        if note.title == title && note.body == body {
+            return;
+        }
+        note.title = title;
+        note.body = body;
+        note.touch();
+        if let Err(err) = self.store.upsert_note(&note) {
+            self.status = Some(format!("保存失败: {err}"));
+        }
+    }
+
+    fn export_notes(&mut self) {
+        self.flush_all();
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("导出便签")
+            .add_filter("Zip", &["zip"])
+            .set_file_name("rustick-notes.zip")
+            .save_file()
+        else {
+            return;
+        };
+        let path = if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+        {
+            path
+        } else {
+            path.with_extension("zip")
+        };
+        // rustick-store/src/transfer.rs SqliteStore::export_notes_zip
+        match self.store.export_notes_zip(&path) {
+            Ok(count) => self.status = Some(format!("已导出 {count} 张便签")),
+            Err(err) => self.status = Some(format!("导出失败: {err}")),
+        }
+    }
+
+    fn import_notes(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("导入便签")
+            .add_filter("Zip", &["zip"])
+            .pick_file()
+        else {
+            return;
+        };
+        // rustick-store/src/transfer.rs SqliteStore::import_notes_zip
+        match self.store.import_notes_zip(&path) {
+            Ok(report) => {
+                self.status = Some(format!(
+                    "已导入 {} 张，跳过 {} 张（便签 ID 已存在）",
+                    report.imported, report.skipped
+                ));
+            }
+            Err(err) => self.status = Some(format!("导入失败: {err}")),
         }
     }
 
@@ -244,6 +363,26 @@ impl RustickApp {
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
+                AppAction::OpenSettings => self.manager.open_settings(),
+                AppAction::SetGroup(id, group) => self.set_group(id, group),
+                AppAction::RenameGroup(old, new) => self.rename_group(old, new),
+                AppAction::DeleteGroup(group) => {
+                    // 分组下的便签回到默认分组（group_name 为空）。
+                    let ids: Vec<Uuid> = self
+                        .store
+                        .list_notes()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|n| n.group_name == group)
+                        .map(|n| n.id)
+                        .collect();
+                    for id in ids {
+                        self.set_group(id, String::new());
+                    }
+                }
+                AppAction::SetNoteText(id, title, body) => self.set_note_text(id, title, body),
+                AppAction::ExportNotes => self.export_notes(),
+                AppAction::ImportNotes => self.import_notes(),
                 AppAction::Quit => {
                     self.flush_all();
                     self.quit = true;
@@ -257,6 +396,8 @@ impl RustickApp {
         for state in self.stickies.values_mut() {
             if state.dirty {
                 flush_note(&self.store, state);
+            } else if state.geom_dirty {
+                flush_geometry(&self.store, state);
             }
         }
     }
@@ -274,6 +415,7 @@ impl RustickApp {
                 TrayCommand::ShowAll => AppAction::ShowAll,
                 TrayCommand::HideAll => AppAction::HideAll,
                 TrayCommand::OpenManager => AppAction::OpenManager,
+                TrayCommand::OpenSettings => AppAction::OpenSettings,
                 TrayCommand::Quit => AppAction::Quit,
             })
             .collect();
@@ -318,13 +460,38 @@ impl eframe::App for RustickApp {
 
         let mut actions = Vec::new();
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        // 底部栏：状态提示 / 无托盘时的设置与退出入口（单独占位，不挤压列表高度计算）。
+        if self.manager.visible && (self.status.is_some() || self.tray.is_none()) {
+            egui::TopBottomPanel::bottom("manager-footer").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(status) = &self.status {
+                        ui.label(status);
+                    }
+                    if self.tray.is_none() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("退出").clicked() {
+                                actions.push(AppAction::Quit);
+                            }
+                            if ui.button("设置").clicked() {
+                                actions.push(AppAction::OpenSettings);
+                            }
+                        });
+                    }
+                });
+            });
+        }
+
+        let panel = egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::ZERO);
+        egui::CentralPanel::default().frame(panel).show(ctx, |ui| {
             if self.manager.visible {
-                show_manager(ui, &self.store, &mut self.manager, &mut actions);
-                if let Some(status) = &self.status {
-                    ui.separator();
-                    ui.label(status);
+                let mut notes = self.store.list_notes().unwrap_or_default();
+                for note in &mut notes {
+                    if let Some(sticky) = self.stickies.get(&note.id) {
+                        note.title.clone_from(&sticky.note.title);
+                        note.body.clone_from(&sticky.note.body);
+                    }
                 }
+                show_manager(ui, &notes, &mut self.manager, &mut actions);
             } else {
                 ui.vertical_centered(|ui| {
                     ui.add_space(40.0);
@@ -335,15 +502,11 @@ impl eframe::App for RustickApp {
                     }
                 });
             }
-            if self.tray.is_none() {
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("退出").clicked() {
-                        actions.push(AppAction::Quit);
-                    }
-                });
-            }
         });
+
+        if self.manager.settings_open {
+            show_settings_viewport(ctx, &self.store, &mut self.manager);
+        }
 
         let ids: Vec<Uuid> = self.stickies.keys().copied().collect();
         for id in ids {
@@ -355,7 +518,7 @@ impl eframe::App for RustickApp {
         self.handle_actions(actions, ctx);
 
         // Poll tray + autosave timers; keep this slow to stay light on CPU.
-        if self.stickies.values().any(|s| s.dirty) {
+        if self.stickies.values().any(|s| s.dirty || s.geom_dirty) {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(1000));

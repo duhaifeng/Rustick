@@ -13,6 +13,8 @@ pub enum NoteColor {
     Pink,
     Green,
     Gray,
+    /// User-picked paper color, stored as `#rrggbb`.
+    Custom(u8, u8, u8),
 }
 
 impl NoteColor {
@@ -31,6 +33,7 @@ impl NoteColor {
             NoteColor::Pink => "Pink",
             NoteColor::Green => "Green",
             NoteColor::Gray => "Gray",
+            NoteColor::Custom(_, _, _) => "Custom",
         }
     }
 }
@@ -54,6 +57,8 @@ pub struct Note {
     pub updated_at: DateTime<Utc>,
     pub revision: u64,
     pub deleted_at: Option<DateTime<Utc>>,
+    /// Empty means the note is not in a group.
+    pub group_name: String,
 }
 
 impl Note {
@@ -71,6 +76,7 @@ impl Note {
             updated_at: now,
             revision: 1,
             deleted_at: None,
+            group_name: String::new(),
         }
     }
 
@@ -109,7 +115,13 @@ pub struct Attachment {
 }
 
 impl Attachment {
-    pub fn new(note_id: Uuid, filename: impl Into<String>, mime: impl Into<String>, sha256: impl Into<String>, relative_path: impl Into<String>) -> Self {
+    pub fn new(
+        note_id: Uuid,
+        filename: impl Into<String>,
+        mime: impl Into<String>,
+        sha256: impl Into<String>,
+        relative_path: impl Into<String>,
+    ) -> Self {
         Self {
             id: Uuid::new_v4(),
             note_id,

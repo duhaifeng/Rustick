@@ -4,9 +4,7 @@ use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
-use rustick_core::{
-    AppSettings, Attachment, Note, NoteColor, NoteStore, StoreError, WindowState,
-};
+use rustick_core::{AppSettings, Attachment, Note, NoteColor, NoteStore, StoreError, WindowState};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -24,7 +22,8 @@ impl SqliteStore {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
         fs::create_dir_all(&data_dir).map_err(|e| StoreError::Io(e.to_string()))?;
-        fs::create_dir_all(attachments_dir(&data_dir)).map_err(|e| StoreError::Io(e.to_string()))?;
+        fs::create_dir_all(attachments_dir(&data_dir))
+            .map_err(|e| StoreError::Io(e.to_string()))?;
 
         let conn = match Connection::open(db_path) {
             Ok(c) => c,
@@ -57,7 +56,10 @@ impl SqliteStore {
     }
 
     fn migrate(&self) -> Result<(), StoreError> {
-        let conn = self.conn.lock().map_err(|e| StoreError::Database(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS notes (
@@ -71,7 +73,8 @@ impl SqliteStore {
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 revision INTEGER NOT NULL,
-                deleted_at TEXT
+                deleted_at TEXT,
+                group_name TEXT NOT NULL DEFAULT ''
             );
 
             CREATE TABLE IF NOT EXISTS attachments (
@@ -105,13 +108,39 @@ impl SqliteStore {
             "#,
         )
         .map_err(|e| StoreError::Database(e.to_string()))?;
+        let mut info = conn
+            .prepare("PRAGMA table_info(notes)")
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let names = info
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let mut has_group = false;
+        for name in names {
+            if name.map_err(|e| StoreError::Database(e.to_string()))? == "group_name" {
+                has_group = true;
+                break;
+            }
+        }
+        drop(info);
+        if !has_group {
+            conn.execute(
+                "ALTER TABLE notes ADD COLUMN group_name TEXT NOT NULL DEFAULT ''",
+                [],
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        }
         Ok(())
     }
 
     fn ensure_settings(&self) -> Result<(), StoreError> {
-        let conn = self.conn.lock().map_err(|e| StoreError::Database(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
         let count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM settings WHERE id = 1", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM settings WHERE id = 1", [], |r| {
+                r.get(0)
+            })
             .map_err(|e| StoreError::Database(e.to_string()))?;
         if count == 0 {
             let s = AppSettings::default();
@@ -128,6 +157,72 @@ impl SqliteStore {
         }
         Ok(())
     }
+
+    /// 按原附件 ID 写入文件和记录。ID 已存在时不覆盖。
+    pub fn put_attachment(
+        &self,
+        attachment: &Attachment,
+        bytes: &[u8],
+    ) -> Result<bool, StoreError> {
+        if self.get_note(attachment.note_id)?.is_none() {
+            return Err(StoreError::NotFound(attachment.note_id.to_string()));
+        }
+        {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| StoreError::Database(e.to_string()))?;
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM attachments WHERE id = ?1",
+                    params![attachment.id.to_string()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| StoreError::Database(e.to_string()))?;
+            if exists.is_some() {
+                return Ok(false);
+            }
+        }
+
+        let mime = if attachment.mime.is_empty() {
+            guess_mime(&attachment.filename).to_string()
+        } else {
+            attachment.mime.clone()
+        };
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        let sha256 = hex::encode(hasher.finalize());
+        let relative_path = format!("attachments/{}/{}", attachment.note_id, attachment.id);
+        let abs = self.data_dir.join(&relative_path);
+        if let Some(parent) = abs.parent() {
+            fs::create_dir_all(parent).map_err(|e| StoreError::Io(e.to_string()))?;
+        }
+        fs::write(&abs, bytes).map_err(|e| StoreError::Io(e.to_string()))?;
+
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO attachments (id, note_id, filename, mime, sha256, relative_path, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                attachment.id.to_string(),
+                attachment.note_id.to_string(),
+                attachment.filename,
+                mime,
+                sha256,
+                relative_path,
+                attachment.created_at.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| {
+            let _ = fs::remove_file(&abs);
+            StoreError::Database(e.to_string())
+        })?;
+        Ok(true)
+    }
 }
 
 fn parse_color(s: &str) -> Result<NoteColor, StoreError> {
@@ -137,17 +232,30 @@ fn parse_color(s: &str) -> Result<NoteColor, StoreError> {
         "pink" => Ok(NoteColor::Pink),
         "green" => Ok(NoteColor::Green),
         "gray" => Ok(NoteColor::Gray),
-        other => Err(StoreError::Invalid(format!("unknown color: {other}"))),
+        other => parse_hex_color(other)
+            .ok_or_else(|| StoreError::Invalid(format!("unknown color: {other}"))),
     }
 }
 
-fn color_str(c: NoteColor) -> &'static str {
+fn parse_hex_color(s: &str) -> Option<NoteColor> {
+    let hex = s.strip_prefix('#')?;
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some(NoteColor::Custom(r, g, b))
+}
+
+fn color_str(c: NoteColor) -> String {
     match c {
-        NoteColor::Yellow => "yellow",
-        NoteColor::Blue => "blue",
-        NoteColor::Pink => "pink",
-        NoteColor::Green => "green",
-        NoteColor::Gray => "gray",
+        NoteColor::Yellow => "yellow".to_string(),
+        NoteColor::Blue => "blue".to_string(),
+        NoteColor::Pink => "pink".to_string(),
+        NoteColor::Green => "green".to_string(),
+        NoteColor::Gray => "gray".to_string(),
+        NoteColor::Custom(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
     }
 }
 
@@ -159,7 +267,12 @@ fn parse_dt(s: &str) -> Result<DateTime<Utc>, StoreError> {
 
 fn row_to_note(row: &rusqlite::Row<'_>) -> Result<Note, rusqlite::Error> {
     let color_s: String = row.get(3)?;
-    let color = parse_color(&color_s).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))))?;
+    let color = parse_color(&color_s).map_err(|e| {
+        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            e.to_string(),
+        )))
+    })?;
     let created: String = row.get(7)?;
     let updated: String = row.get(8)?;
     let deleted: Option<String> = row.get(10)?;
@@ -198,6 +311,7 @@ fn row_to_note(row: &rusqlite::Row<'_>) -> Result<Note, rusqlite::Error> {
             })?),
             None => None,
         },
+        group_name: row.get::<_, String>(11).unwrap_or_default(),
     })
 }
 
@@ -218,10 +332,13 @@ fn guess_mime(filename: &str) -> &'static str {
 
 impl NoteStore for SqliteStore {
     fn list_notes(&self) -> Result<Vec<Note>, StoreError> {
-        let conn = self.conn.lock().map_err(|e| StoreError::Database(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, title, body, color, opacity, pinned, collapsed, created_at, updated_at, revision, deleted_at
+                "SELECT id, title, body, color, opacity, pinned, collapsed, created_at, updated_at, revision, deleted_at, group_name
                  FROM notes WHERE deleted_at IS NULL ORDER BY updated_at DESC",
             )
             .map_err(|e| StoreError::Database(e.to_string()))?;
@@ -236,9 +353,12 @@ impl NoteStore for SqliteStore {
     }
 
     fn get_note(&self, id: Uuid) -> Result<Option<Note>, StoreError> {
-        let conn = self.conn.lock().map_err(|e| StoreError::Database(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
         conn.query_row(
-            "SELECT id, title, body, color, opacity, pinned, collapsed, created_at, updated_at, revision, deleted_at
+            "SELECT id, title, body, color, opacity, pinned, collapsed, created_at, updated_at, revision, deleted_at, group_name
              FROM notes WHERE id = ?1",
             params![id.to_string()],
             row_to_note,
@@ -248,10 +368,13 @@ impl NoteStore for SqliteStore {
     }
 
     fn upsert_note(&self, note: &Note) -> Result<(), StoreError> {
-        let conn = self.conn.lock().map_err(|e| StoreError::Database(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
         conn.execute(
-            "INSERT INTO notes (id, title, body, color, opacity, pinned, collapsed, created_at, updated_at, revision, deleted_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+            "INSERT INTO notes (id, title, body, color, opacity, pinned, collapsed, created_at, updated_at, revision, deleted_at, group_name)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
              ON CONFLICT(id) DO UPDATE SET
                title=excluded.title,
                body=excluded.body,
@@ -261,7 +384,8 @@ impl NoteStore for SqliteStore {
                collapsed=excluded.collapsed,
                updated_at=excluded.updated_at,
                revision=excluded.revision,
-               deleted_at=excluded.deleted_at",
+               deleted_at=excluded.deleted_at,
+               group_name=excluded.group_name",
             params![
                 note.id.to_string(),
                 note.title,
@@ -274,6 +398,7 @@ impl NoteStore for SqliteStore {
                 note.updated_at.to_rfc3339(),
                 note.revision as i64,
                 note.deleted_at.map(|d| d.to_rfc3339()),
+                note.group_name,
             ],
         )
         .map_err(|e| StoreError::Database(e.to_string()))?;
@@ -295,7 +420,10 @@ impl NoteStore for SqliteStore {
     }
 
     fn list_attachments(&self, note_id: Uuid) -> Result<Vec<Attachment>, StoreError> {
-        let conn = self.conn.lock().map_err(|e| StoreError::Database(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, note_id, filename, mime, sha256, relative_path, created_at
@@ -373,7 +501,10 @@ impl NoteStore for SqliteStore {
             created_at: Utc::now(),
         };
 
-        let conn = self.conn.lock().map_err(|e| StoreError::Database(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
         conn.execute(
             "INSERT INTO attachments (id, note_id, filename, mime, sha256, relative_path, created_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7)",
@@ -395,7 +526,10 @@ impl NoteStore for SqliteStore {
     }
 
     fn remove_attachment(&self, id: Uuid) -> Result<(), StoreError> {
-        let conn = self.conn.lock().map_err(|e| StoreError::Database(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
         let relative: Option<String> = conn
             .query_row(
                 "SELECT relative_path FROM attachments WHERE id = ?1",
@@ -423,7 +557,10 @@ impl NoteStore for SqliteStore {
     }
 
     fn get_window_state(&self, note_id: Uuid) -> Result<Option<WindowState>, StoreError> {
-        let conn = self.conn.lock().map_err(|e| StoreError::Database(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
         conn.query_row(
             "SELECT note_id, pos_x, pos_y, width, height, open FROM window_state WHERE note_id = ?1",
             params![note_id.to_string()],
@@ -448,7 +585,10 @@ impl NoteStore for SqliteStore {
     }
 
     fn upsert_window_state(&self, state: &WindowState) -> Result<(), StoreError> {
-        let conn = self.conn.lock().map_err(|e| StoreError::Database(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
         conn.execute(
             "INSERT INTO window_state (note_id, pos_x, pos_y, width, height, open)
              VALUES (?1,?2,?3,?4,?5,?6)
@@ -472,7 +612,10 @@ impl NoteStore for SqliteStore {
     }
 
     fn list_open_windows(&self) -> Result<Vec<WindowState>, StoreError> {
-        let conn = self.conn.lock().map_err(|e| StoreError::Database(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
         let mut stmt = conn
             .prepare(
                 "SELECT note_id, pos_x, pos_y, width, height, open FROM window_state WHERE open = 1",
@@ -503,7 +646,10 @@ impl NoteStore for SqliteStore {
     }
 
     fn get_settings(&self) -> Result<AppSettings, StoreError> {
-        let conn = self.conn.lock().map_err(|e| StoreError::Database(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
         conn.query_row(
             "SELECT device_id, server_url, username, password FROM settings WHERE id = 1",
             [],
@@ -525,7 +671,10 @@ impl NoteStore for SqliteStore {
     }
 
     fn save_settings(&self, settings: &AppSettings) -> Result<(), StoreError> {
-        let conn = self.conn.lock().map_err(|e| StoreError::Database(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
         conn.execute(
             "UPDATE settings SET device_id=?1, server_url=?2, username=?3, password=?4 WHERE id=1",
             params![
@@ -594,6 +743,16 @@ mod tests {
         assert_eq!(list.len(), 1);
         store.remove_attachment(att.id).unwrap();
         assert!(store.list_attachments(note.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn custom_color_roundtrip() {
+        let (_dir, store) = temp_store();
+        let mut note = Note::new("c");
+        note.color = NoteColor::Custom(12, 34, 56);
+        store.upsert_note(&note).unwrap();
+        let loaded = store.get_note(note.id).unwrap().unwrap();
+        assert_eq!(loaded.color, NoteColor::Custom(12, 34, 56));
     }
 
     #[test]

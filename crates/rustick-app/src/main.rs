@@ -15,12 +15,18 @@ fn main() -> eframe::Result {
 
     // Root viewport must stay mapped on Wayland/X11; hiding it can exit the event loop.
     // Desktop-first UX minimizes the manager when the tray is available (see app update).
+    let (rgba, width, height) = tray::sticky_icon_rgba();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Rustick")
             .with_app_id("dev.rustick.notes")
-            .with_inner_size([440.0, 560.0])
-            .with_min_inner_size([360.0, 420.0])
+            .with_inner_size([800.0, 560.0])
+            .with_min_inner_size([620.0, 420.0])
+            .with_icon(egui::IconData {
+                rgba,
+                width,
+                height,
+            })
             .with_visible(true),
         // Wayland: eglSwapBuffers with vsync blocks the whole UI thread waiting for a
         // frame callback on minimized/occluded surfaces (root manager is minimized in

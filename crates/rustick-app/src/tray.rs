@@ -9,6 +9,7 @@ pub enum TrayCommand {
     ShowAll,
     HideAll,
     OpenManager,
+    OpenSettings,
     Quit,
 }
 
@@ -40,16 +41,18 @@ impl TrayHandle {
 
         let (tx, rx) = mpsc::channel();
 
-        let new_item = MenuItem::new("New note", true, None);
-        let show_item = MenuItem::new("Show all", true, None);
-        let hide_item = MenuItem::new("Hide all", true, None);
-        let manager_item = MenuItem::new("Open manager", true, None);
-        let quit_item = MenuItem::new("Quit", true, None);
+        let new_item = MenuItem::new("新建便签", true, None);
+        let show_item = MenuItem::new("全部显示", true, None);
+        let hide_item = MenuItem::new("全部隐藏", true, None);
+        let manager_item = MenuItem::new("打开管理器", true, None);
+        let settings_item = MenuItem::new("设置", true, None);
+        let quit_item = MenuItem::new("退出", true, None);
 
         let new_id = new_item.id().clone();
         let show_id = show_item.id().clone();
         let hide_id = hide_item.id().clone();
         let manager_id = manager_item.id().clone();
+        let settings_id = settings_item.id().clone();
         let quit_id = quit_item.id().clone();
 
         let menu = Menu::new();
@@ -59,6 +62,7 @@ impl TrayHandle {
             &hide_item,
             &PredefinedMenuItem::separator(),
             &manager_item,
+            &settings_item,
             &PredefinedMenuItem::separator(),
             &quit_item,
         ]);
@@ -81,6 +85,7 @@ impl TrayHandle {
         let show_id_c = show_id.clone();
         let hide_id_c = hide_id.clone();
         let manager_id_c = manager_id.clone();
+        let settings_id_c = settings_id.clone();
         let quit_id_c = quit_id.clone();
         std::thread::spawn(move || {
             let menu_rx = MenuEvent::receiver();
@@ -93,6 +98,8 @@ impl TrayHandle {
                     Some(TrayCommand::HideAll)
                 } else if event.id == manager_id_c {
                     Some(TrayCommand::OpenManager)
+                } else if event.id == settings_id_c {
+                    Some(TrayCommand::OpenSettings)
                 } else if event.id == quit_id_c {
                     Some(TrayCommand::Quit)
                 } else {
@@ -120,7 +127,7 @@ impl TrayHandle {
             }
         });
 
-        let _ = (new_id, show_id, hide_id, manager_id, quit_id);
+        let _ = (new_id, show_id, hide_id, manager_id, settings_id, quit_id);
 
         Some((
             Self {
@@ -141,25 +148,68 @@ impl TrayHandle {
 }
 
 fn make_icon() -> Option<Icon> {
-    // Simple 32x32 yellow sticky icon.
-    let size = 32u32;
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
-    for y in 0..size {
-        for x in 0..size {
-            let i = ((y * size + x) * 4) as usize;
-            let border = x == 0 || y == 0 || x == size - 1 || y == size - 1;
-            if border {
-                rgba[i] = 180;
-                rgba[i + 1] = 140;
-                rgba[i + 2] = 20;
-                rgba[i + 3] = 255;
-            } else {
-                rgba[i] = 255;
-                rgba[i + 1] = 224;
-                rgba[i + 2] = 80;
-                rgba[i + 3] = 255;
+    let (rgba, width, height) = sticky_icon_rgba();
+    Icon::from_rgba(rgba, width, height).ok()
+}
+
+/// 64×64 sticky-note icon with a transparent margin so it stays visible on a dark top bar.
+pub fn sticky_icon_rgba() -> (Vec<u8>, u32, u32) {
+    let n = 64i32;
+    let mut rgba = vec![0u8; (n * n * 4) as usize];
+    let margin = 8i32;
+    let radius = 10i32;
+    let right = n - margin - 1;
+    let bottom = n - margin - 1;
+    let ear = 16i32;
+    for y in 0..n {
+        for x in 0..n {
+            if !in_round_rect(x, y, margin, margin, right, bottom, radius) {
+                continue;
             }
+            let in_ear =
+                x >= right - ear && y <= margin + ear && (x - (right - ear)) + (y - margin) >= ear;
+            let edge = x <= margin + 1 || y <= margin + 1 || x >= right - 1 || y >= bottom - 1;
+            let (r, g, b) = if in_ear {
+                (196, 148, 36)
+            } else if edge {
+                (168, 112, 16)
+            } else {
+                (255, 208, 48)
+            };
+            let i = ((y * n + x) * 4) as usize;
+            rgba[i] = r;
+            rgba[i + 1] = g;
+            rgba[i + 2] = b;
+            rgba[i + 3] = 255;
         }
     }
-    Icon::from_rgba(rgba, size, size).ok()
+    (rgba, n as u32, n as u32)
+}
+
+fn in_round_rect(
+    x: i32,
+    y: i32,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    radius: i32,
+) -> bool {
+    if x < left || y < top || x > right || y > bottom {
+        return false;
+    }
+    let (cx, cy) = if x < left + radius && y < top + radius {
+        (left + radius, top + radius)
+    } else if x > right - radius && y < top + radius {
+        (right - radius, top + radius)
+    } else if x < left + radius && y > bottom - radius {
+        (left + radius, bottom - radius)
+    } else if x > right - radius && y > bottom - radius {
+        (right - radius, bottom - radius)
+    } else {
+        return true;
+    };
+    let dx = x - cx;
+    let dy = y - cy;
+    dx * dx + dy * dy <= radius * radius
 }
