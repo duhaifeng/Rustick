@@ -1,0 +1,197 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+pub const MIN_OPACITY: f32 = 0.3;
+pub const MAX_OPACITY: f32 = 1.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteColor {
+    Yellow,
+    Blue,
+    Pink,
+    Green,
+    Gray,
+}
+
+impl NoteColor {
+    pub const ALL: [NoteColor; 5] = [
+        NoteColor::Yellow,
+        NoteColor::Blue,
+        NoteColor::Pink,
+        NoteColor::Green,
+        NoteColor::Gray,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            NoteColor::Yellow => "Yellow",
+            NoteColor::Blue => "Blue",
+            NoteColor::Pink => "Pink",
+            NoteColor::Green => "Green",
+            NoteColor::Gray => "Gray",
+        }
+    }
+}
+
+impl Default for NoteColor {
+    fn default() -> Self {
+        NoteColor::Yellow
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Note {
+    pub id: Uuid,
+    pub title: String,
+    pub body: String,
+    pub color: NoteColor,
+    pub opacity: f32,
+    pub pinned: bool,
+    pub collapsed: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub revision: u64,
+    pub deleted_at: Option<DateTime<Utc>>,
+}
+
+impl Note {
+    pub fn new(title: impl Into<String>) -> Self {
+        let now = Utc::now();
+        Self {
+            id: Uuid::new_v4(),
+            title: title.into(),
+            body: String::new(),
+            color: NoteColor::default(),
+            opacity: MAX_OPACITY,
+            pinned: false,
+            collapsed: false,
+            created_at: now,
+            updated_at: now,
+            revision: 1,
+            deleted_at: None,
+        }
+    }
+
+    pub fn touch(&mut self) {
+        self.updated_at = Utc::now();
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    pub fn set_opacity(&mut self, opacity: f32) {
+        self.opacity = opacity.clamp(MIN_OPACITY, MAX_OPACITY);
+    }
+
+    pub fn soft_delete(&mut self) {
+        self.deleted_at = Some(Utc::now());
+        self.touch();
+    }
+
+    pub fn is_deleted(&self) -> bool {
+        self.deleted_at.is_some()
+    }
+
+    pub fn attachment_markdown(attachment_id: Uuid, alt: &str) -> String {
+        format!("![{alt}](attachment://{attachment_id})")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Attachment {
+    pub id: Uuid,
+    pub note_id: Uuid,
+    pub filename: String,
+    pub mime: String,
+    pub sha256: String,
+    pub relative_path: String,
+    pub created_at: DateTime<Utc>,
+}
+
+impl Attachment {
+    pub fn new(note_id: Uuid, filename: impl Into<String>, mime: impl Into<String>, sha256: impl Into<String>, relative_path: impl Into<String>) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            note_id,
+            filename: filename.into(),
+            mime: mime.into(),
+            sha256: sha256.into(),
+            relative_path: relative_path.into(),
+            created_at: Utc::now(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowState {
+    pub note_id: Uuid,
+    pub pos_x: f32,
+    pub pos_y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub open: bool,
+}
+
+impl WindowState {
+    pub fn default_for(note_id: Uuid) -> Self {
+        Self {
+            note_id,
+            pos_x: 120.0,
+            pos_y: 120.0,
+            width: 280.0,
+            height: 240.0,
+            open: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub device_id: Uuid,
+    pub server_url: String,
+    pub username: String,
+    /// Phase 1: stored as plain local placeholder; Phase 2 should use OS keyring.
+    pub password: String,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            device_id: Uuid::new_v4(),
+            server_url: String::new(),
+            username: String::new(),
+            password: String::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bump_revision_increments() {
+        let mut n = Note::new("t");
+        let r = n.revision;
+        n.touch();
+        assert_eq!(n.revision, r + 1);
+    }
+
+    #[test]
+    fn opacity_clamped() {
+        let mut n = Note::new("t");
+        n.set_opacity(0.1);
+        assert!((n.opacity - MIN_OPACITY).abs() < f32::EPSILON);
+        n.set_opacity(2.0);
+        assert!((n.opacity - MAX_OPACITY).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn soft_delete_marks_deleted() {
+        let mut n = Note::new("t");
+        assert!(!n.is_deleted());
+        n.soft_delete();
+        assert!(n.is_deleted());
+        assert!(n.revision >= 2);
+    }
+}

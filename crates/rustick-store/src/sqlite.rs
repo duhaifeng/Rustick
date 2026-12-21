@@ -1,0 +1,612 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
+use rustick_core::{
+    AppSettings, Attachment, Note, NoteColor, NoteStore, StoreError, WindowState,
+};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::paths::attachments_dir;
+
+pub struct SqliteStore {
+    conn: Mutex<Connection>,
+    data_dir: PathBuf,
+}
+
+impl SqliteStore {
+    pub fn open(db_path: &Path) -> Result<Self, StoreError> {
+        let data_dir = db_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        fs::create_dir_all(&data_dir).map_err(|e| StoreError::Io(e.to_string()))?;
+        fs::create_dir_all(attachments_dir(&data_dir)).map_err(|e| StoreError::Io(e.to_string()))?;
+
+        let conn = match Connection::open(db_path) {
+            Ok(c) => c,
+            Err(e) => {
+                // Backup unreadable/corrupt DB then recreate.
+                if db_path.exists() {
+                    let backup = db_path.with_extension(format!(
+                        "db.corrupt-{}",
+                        Utc::now().format("%Y%m%d%H%M%S")
+                    ));
+                    let _ = fs::rename(db_path, &backup);
+                }
+                Connection::open(db_path).map_err(|err| {
+                    StoreError::Database(format!("open failed ({e}); recreate failed ({err})"))
+                })?
+            }
+        };
+
+        let store = Self {
+            conn: Mutex::new(conn),
+            data_dir,
+        };
+        store.migrate()?;
+        store.ensure_settings()?;
+        Ok(store)
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    fn migrate(&self) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|e| StoreError::Database(e.to_string()))?;
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS notes (
+                id TEXT PRIMARY KEY NOT NULL,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                color TEXT NOT NULL,
+                opacity REAL NOT NULL,
+                pinned INTEGER NOT NULL,
+                collapsed INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                deleted_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS attachments (
+                id TEXT PRIMARY KEY NOT NULL,
+                note_id TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                mime TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                relative_path TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(note_id) REFERENCES notes(id)
+            );
+
+            CREATE TABLE IF NOT EXISTS window_state (
+                note_id TEXT PRIMARY KEY NOT NULL,
+                pos_x REAL NOT NULL,
+                pos_y REAL NOT NULL,
+                width REAL NOT NULL,
+                height REAL NOT NULL,
+                open INTEGER NOT NULL,
+                FOREIGN KEY(note_id) REFERENCES notes(id)
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                device_id TEXT NOT NULL,
+                server_url TEXT NOT NULL,
+                username TEXT NOT NULL,
+                password TEXT NOT NULL
+            );
+            "#,
+        )
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    fn ensure_settings(&self) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|e| StoreError::Database(e.to_string()))?;
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM settings WHERE id = 1", [], |r| r.get(0))
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        if count == 0 {
+            let s = AppSettings::default();
+            conn.execute(
+                "INSERT INTO settings (id, device_id, server_url, username, password) VALUES (1, ?1, ?2, ?3, ?4)",
+                params![
+                    s.device_id.to_string(),
+                    s.server_url,
+                    s.username,
+                    s.password
+                ],
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+fn parse_color(s: &str) -> Result<NoteColor, StoreError> {
+    match s {
+        "yellow" => Ok(NoteColor::Yellow),
+        "blue" => Ok(NoteColor::Blue),
+        "pink" => Ok(NoteColor::Pink),
+        "green" => Ok(NoteColor::Green),
+        "gray" => Ok(NoteColor::Gray),
+        other => Err(StoreError::Invalid(format!("unknown color: {other}"))),
+    }
+}
+
+fn color_str(c: NoteColor) -> &'static str {
+    match c {
+        NoteColor::Yellow => "yellow",
+        NoteColor::Blue => "blue",
+        NoteColor::Pink => "pink",
+        NoteColor::Green => "green",
+        NoteColor::Gray => "gray",
+    }
+}
+
+fn parse_dt(s: &str) -> Result<DateTime<Utc>, StoreError> {
+    DateTime::parse_from_rfc3339(s)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|e| StoreError::Invalid(format!("bad datetime: {e}")))
+}
+
+fn row_to_note(row: &rusqlite::Row<'_>) -> Result<Note, rusqlite::Error> {
+    let color_s: String = row.get(3)?;
+    let color = parse_color(&color_s).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))))?;
+    let created: String = row.get(7)?;
+    let updated: String = row.get(8)?;
+    let deleted: Option<String> = row.get(10)?;
+    Ok(Note {
+        id: Uuid::parse_str(&row.get::<_, String>(0)?).map_err(|e| {
+            rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                e.to_string(),
+            )))
+        })?,
+        title: row.get(1)?,
+        body: row.get(2)?,
+        color,
+        opacity: row.get(4)?,
+        pinned: row.get::<_, i64>(5)? != 0,
+        collapsed: row.get::<_, i64>(6)? != 0,
+        created_at: parse_dt(&created).map_err(|e| {
+            rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                e.to_string(),
+            )))
+        })?,
+        updated_at: parse_dt(&updated).map_err(|e| {
+            rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                e.to_string(),
+            )))
+        })?,
+        revision: row.get::<_, i64>(9)? as u64,
+        deleted_at: match deleted {
+            Some(s) => Some(parse_dt(&s).map_err(|e| {
+                rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    e.to_string(),
+                )))
+            })?),
+            None => None,
+        },
+    })
+}
+
+fn guess_mime(filename: &str) -> &'static str {
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+impl NoteStore for SqliteStore {
+    fn list_notes(&self) -> Result<Vec<Note>, StoreError> {
+        let conn = self.conn.lock().map_err(|e| StoreError::Database(e.to_string()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, title, body, color, opacity, pinned, collapsed, created_at, updated_at, revision, deleted_at
+                 FROM notes WHERE deleted_at IS NULL ORDER BY updated_at DESC",
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map([], row_to_note)
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| StoreError::Database(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    fn get_note(&self, id: Uuid) -> Result<Option<Note>, StoreError> {
+        let conn = self.conn.lock().map_err(|e| StoreError::Database(e.to_string()))?;
+        conn.query_row(
+            "SELECT id, title, body, color, opacity, pinned, collapsed, created_at, updated_at, revision, deleted_at
+             FROM notes WHERE id = ?1",
+            params![id.to_string()],
+            row_to_note,
+        )
+        .optional()
+        .map_err(|e| StoreError::Database(e.to_string()))
+    }
+
+    fn upsert_note(&self, note: &Note) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|e| StoreError::Database(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO notes (id, title, body, color, opacity, pinned, collapsed, created_at, updated_at, revision, deleted_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+             ON CONFLICT(id) DO UPDATE SET
+               title=excluded.title,
+               body=excluded.body,
+               color=excluded.color,
+               opacity=excluded.opacity,
+               pinned=excluded.pinned,
+               collapsed=excluded.collapsed,
+               updated_at=excluded.updated_at,
+               revision=excluded.revision,
+               deleted_at=excluded.deleted_at",
+            params![
+                note.id.to_string(),
+                note.title,
+                note.body,
+                color_str(note.color),
+                note.opacity,
+                note.pinned as i64,
+                note.collapsed as i64,
+                note.created_at.to_rfc3339(),
+                note.updated_at.to_rfc3339(),
+                note.revision as i64,
+                note.deleted_at.map(|d| d.to_rfc3339()),
+            ],
+        )
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    fn soft_delete_note(&self, id: Uuid) -> Result<(), StoreError> {
+        let mut note = self
+            .get_note(id)?
+            .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
+        note.soft_delete();
+        self.upsert_note(&note)?;
+        let mut ws = self
+            .get_window_state(id)?
+            .unwrap_or_else(|| WindowState::default_for(id));
+        ws.open = false;
+        self.upsert_window_state(&ws)?;
+        Ok(())
+    }
+
+    fn list_attachments(&self, note_id: Uuid) -> Result<Vec<Attachment>, StoreError> {
+        let conn = self.conn.lock().map_err(|e| StoreError::Database(e.to_string()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, note_id, filename, mime, sha256, relative_path, created_at
+                 FROM attachments WHERE note_id = ?1 ORDER BY created_at ASC",
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![note_id.to_string()], |row| {
+                Ok(Attachment {
+                    id: Uuid::parse_str(&row.get::<_, String>(0)?).map_err(|e| {
+                        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            e.to_string(),
+                        )))
+                    })?,
+                    note_id: Uuid::parse_str(&row.get::<_, String>(1)?).map_err(|e| {
+                        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            e.to_string(),
+                        )))
+                    })?,
+                    filename: row.get(2)?,
+                    mime: row.get(3)?,
+                    sha256: row.get(4)?,
+                    relative_path: row.get(5)?,
+                    created_at: parse_dt(&row.get::<_, String>(6)?).map_err(|e| {
+                        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            e.to_string(),
+                        )))
+                    })?,
+                })
+            })
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| StoreError::Database(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    fn add_attachment(
+        &self,
+        note_id: Uuid,
+        filename: &str,
+        mime: &str,
+        bytes: &[u8],
+    ) -> Result<Attachment, StoreError> {
+        if self.get_note(note_id)?.is_none() {
+            return Err(StoreError::NotFound(note_id.to_string()));
+        }
+        let id = Uuid::new_v4();
+        let mime = if mime.is_empty() {
+            guess_mime(filename)
+        } else {
+            mime
+        };
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        let sha256 = hex::encode(hasher.finalize());
+        let relative_path = format!("attachments/{note_id}/{id}");
+        let abs = self.data_dir.join(&relative_path);
+        if let Some(parent) = abs.parent() {
+            fs::create_dir_all(parent).map_err(|e| StoreError::Io(e.to_string()))?;
+        }
+        fs::write(&abs, bytes).map_err(|e| StoreError::Io(e.to_string()))?;
+
+        let attachment = Attachment {
+            id,
+            note_id,
+            filename: filename.to_string(),
+            mime: mime.to_string(),
+            sha256,
+            relative_path,
+            created_at: Utc::now(),
+        };
+
+        let conn = self.conn.lock().map_err(|e| StoreError::Database(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO attachments (id, note_id, filename, mime, sha256, relative_path, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                attachment.id.to_string(),
+                attachment.note_id.to_string(),
+                attachment.filename,
+                attachment.mime,
+                attachment.sha256,
+                attachment.relative_path,
+                attachment.created_at.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| {
+            let _ = fs::remove_file(&abs);
+            StoreError::Database(e.to_string())
+        })?;
+        Ok(attachment)
+    }
+
+    fn remove_attachment(&self, id: Uuid) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|e| StoreError::Database(e.to_string()))?;
+        let relative: Option<String> = conn
+            .query_row(
+                "SELECT relative_path FROM attachments WHERE id = ?1",
+                params![id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let Some(relative) = relative else {
+            return Err(StoreError::NotFound(id.to_string()));
+        };
+        conn.execute(
+            "DELETE FROM attachments WHERE id = ?1",
+            params![id.to_string()],
+        )
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+        drop(conn);
+        let abs = self.data_dir.join(relative);
+        let _ = fs::remove_file(abs);
+        Ok(())
+    }
+
+    fn attachment_absolute_path(&self, attachment: &Attachment) -> PathBuf {
+        self.data_dir.join(&attachment.relative_path)
+    }
+
+    fn get_window_state(&self, note_id: Uuid) -> Result<Option<WindowState>, StoreError> {
+        let conn = self.conn.lock().map_err(|e| StoreError::Database(e.to_string()))?;
+        conn.query_row(
+            "SELECT note_id, pos_x, pos_y, width, height, open FROM window_state WHERE note_id = ?1",
+            params![note_id.to_string()],
+            |row| {
+                Ok(WindowState {
+                    note_id: Uuid::parse_str(&row.get::<_, String>(0)?).map_err(|e| {
+                        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            e.to_string(),
+                        )))
+                    })?,
+                    pos_x: row.get(1)?,
+                    pos_y: row.get(2)?,
+                    width: row.get(3)?,
+                    height: row.get(4)?,
+                    open: row.get::<_, i64>(5)? != 0,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| StoreError::Database(e.to_string()))
+    }
+
+    fn upsert_window_state(&self, state: &WindowState) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|e| StoreError::Database(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO window_state (note_id, pos_x, pos_y, width, height, open)
+             VALUES (?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(note_id) DO UPDATE SET
+               pos_x=excluded.pos_x,
+               pos_y=excluded.pos_y,
+               width=excluded.width,
+               height=excluded.height,
+               open=excluded.open",
+            params![
+                state.note_id.to_string(),
+                state.pos_x,
+                state.pos_y,
+                state.width,
+                state.height,
+                state.open as i64,
+            ],
+        )
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    fn list_open_windows(&self) -> Result<Vec<WindowState>, StoreError> {
+        let conn = self.conn.lock().map_err(|e| StoreError::Database(e.to_string()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT note_id, pos_x, pos_y, width, height, open FROM window_state WHERE open = 1",
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(WindowState {
+                    note_id: Uuid::parse_str(&row.get::<_, String>(0)?).map_err(|e| {
+                        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            e.to_string(),
+                        )))
+                    })?,
+                    pos_x: row.get(1)?,
+                    pos_y: row.get(2)?,
+                    width: row.get(3)?,
+                    height: row.get(4)?,
+                    open: row.get::<_, i64>(5)? != 0,
+                })
+            })
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| StoreError::Database(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    fn get_settings(&self) -> Result<AppSettings, StoreError> {
+        let conn = self.conn.lock().map_err(|e| StoreError::Database(e.to_string()))?;
+        conn.query_row(
+            "SELECT device_id, server_url, username, password FROM settings WHERE id = 1",
+            [],
+            |row| {
+                Ok(AppSettings {
+                    device_id: Uuid::parse_str(&row.get::<_, String>(0)?).map_err(|e| {
+                        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            e.to_string(),
+                        )))
+                    })?,
+                    server_url: row.get(1)?,
+                    username: row.get(2)?,
+                    password: row.get(3)?,
+                })
+            },
+        )
+        .map_err(|e| StoreError::Database(e.to_string()))
+    }
+
+    fn save_settings(&self, settings: &AppSettings) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|e| StoreError::Database(e.to_string()))?;
+        conn.execute(
+            "UPDATE settings SET device_id=?1, server_url=?2, username=?3, password=?4 WHERE id=1",
+            params![
+                settings.device_id.to_string(),
+                settings.server_url,
+                settings.username,
+                settings.password,
+            ],
+        )
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustick_core::NoteStore;
+
+    fn temp_store() -> (tempfile::TempDir, SqliteStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("t.db")).unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn create_and_list_note() {
+        let (_dir, store) = temp_store();
+        let note = Note::new("hello");
+        store.upsert_note(&note).unwrap();
+        let list = store.list_notes().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].title, "hello");
+    }
+
+    #[test]
+    fn soft_delete_hides_from_list() {
+        let (_dir, store) = temp_store();
+        let note = Note::new("bye");
+        store.upsert_note(&note).unwrap();
+        store.soft_delete_note(note.id).unwrap();
+        assert!(store.list_notes().unwrap().is_empty());
+        assert!(store.get_note(note.id).unwrap().unwrap().is_deleted());
+    }
+
+    #[test]
+    fn revision_persists() {
+        let (_dir, store) = temp_store();
+        let mut note = Note::new("r");
+        note.touch();
+        store.upsert_note(&note).unwrap();
+        let loaded = store.get_note(note.id).unwrap().unwrap();
+        assert_eq!(loaded.revision, note.revision);
+    }
+
+    #[test]
+    fn attachment_roundtrip() {
+        let (_dir, store) = temp_store();
+        let note = Note::new("img");
+        store.upsert_note(&note).unwrap();
+        let att = store
+            .add_attachment(note.id, "a.png", "image/png", b"\x89PNG")
+            .unwrap();
+        assert!(store.attachment_absolute_path(&att).exists());
+        let list = store.list_attachments(note.id).unwrap();
+        assert_eq!(list.len(), 1);
+        store.remove_attachment(att.id).unwrap();
+        assert!(store.list_attachments(note.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn window_state_roundtrip() {
+        let (_dir, store) = temp_store();
+        let note = Note::new("w");
+        store.upsert_note(&note).unwrap();
+        let mut ws = WindowState::default_for(note.id);
+        ws.pos_x = 42.0;
+        ws.open = true;
+        store.upsert_window_state(&ws).unwrap();
+        let open = store.list_open_windows().unwrap();
+        assert_eq!(open.len(), 1);
+        assert!((open[0].pos_x - 42.0).abs() < f32::EPSILON);
+    }
+}
