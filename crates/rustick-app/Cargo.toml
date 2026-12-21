@@ -1,0 +1,23 @@
+[package]
+name = "rustick-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Rustick desktop sticky notes application"
+default-run = "rustick"
+
+[[bin]]
+name = "rustick"
+path = "src/main.rs"
+
+[dependencies]
+rustick-core = { workspace = true }
+rustick-store = { workspace = true }
+chrono = { workspace = true }
+eframe = { workspace = true }
+egui = { workspace = true }
+image = { workspace = true }
+parking_lot = { workspace = true }
+rfd = { workspace = true }
+tray-icon = { workspace = true }
+uuid = { workspace = true }
