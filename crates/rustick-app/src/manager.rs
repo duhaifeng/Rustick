@@ -78,6 +78,7 @@ impl ManagerState {
 pub fn show_manager(
     ui: &mut egui::Ui,
     notes: &[Note],
+    groups: &[String],
     state: &mut ManagerState,
     actions: &mut Vec<AppAction>,
 ) {
@@ -156,12 +157,14 @@ pub fn show_manager(
                     .small(),
             );
 
-            // 分组列表：默认分组在前，其余按名称排序。
-            let mut names: Vec<String> = notes
-                .iter()
-                .map(|n| n.group_name.clone())
-                .filter(|n| !n.is_empty())
-                .collect();
+            // 分组列表：默认分组在前，其余按名称排序。空分组来自 groups 表，不随便签删光而消失。
+            let mut names = groups.to_vec();
+            for note in notes {
+                if !note.group_name.is_empty() && !names.iter().any(|name| name == &note.group_name)
+                {
+                    names.push(note.group_name.clone());
+                }
+            }
             names.sort_by_key(|n| n.to_lowercase());
             names.dedup();
             let q = state.search.to_lowercase();
@@ -171,7 +174,7 @@ pub fn show_manager(
                 .auto_shrink([false, false])
                 .max_height(list_h)
                 .show(ui, |ui| {
-                    if notes.is_empty() {
+                    if notes.is_empty() && names.is_empty() {
                         ui.add_space(48.0);
                         ui.vertical_centered(|ui| {
                             ui.label(RichText::new("还没有便签").size(17.0).weak());
@@ -191,7 +194,7 @@ pub fn show_manager(
                                         .contains(&q)
                             })
                             .collect();
-                        if matched.is_empty() && (!name.is_empty() || !q.is_empty()) {
+                        if matched.is_empty() && !q.is_empty() {
                             continue;
                         }
                         any = true;
@@ -646,7 +649,7 @@ fn note_card(
 
     let on_row = ui.rect_contains_pointer(rect) && state.dragging.is_none();
     let text_right = if on_row {
-        row.right() - 34.0
+        row.right() - 66.0
     } else {
         row.right() - 8.0
     };
@@ -686,8 +689,65 @@ fn note_card(
         sub_color,
     );
 
-    let mut delete_hovered = false;
+    let mut action_hovered = false;
     if on_row {
+        let pop_rect = Rect::from_center_size(
+            Pos2::new(row.right() - 48.0, row.center().y),
+            Vec2::splat(26.0),
+        );
+        let pop = ui
+            .interact(
+                pop_rect,
+                egui::Id::new(("note-popout", note.id)),
+                Sense::click(),
+            )
+            .on_hover_text("弹出为屏幕便签");
+        let pop_hovered = pop.hovered();
+        action_hovered |= pop_hovered;
+        if pop_hovered {
+            ui.painter()
+                .rect_filled(pop_rect, 6.0, ACCENT.gamma_multiply(0.18));
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let pop_color = if pop_hovered {
+            ACCENT
+        } else {
+            title_color.gamma_multiply(0.75)
+        };
+        // 「在新窗口打开」图标：缺角圆角方框 + 右上角斜箭头，按 24 格坐标缩放绘制。
+        let pop_stroke = Stroke::new(1.5_f32, pop_color);
+        let scale = 14.0 / 24.0;
+        let at = |x: f32, y: f32| pop_rect.center() + (Vec2::new(x, y) - Vec2::splat(12.0)) * scale;
+        let painter = ui.painter();
+        painter.add(Shape::line(
+            [
+                (18.0, 13.0),
+                (18.0, 19.0),
+                (17.4, 20.4),
+                (16.0, 21.0),
+                (5.0, 21.0),
+                (3.6, 20.4),
+                (3.0, 19.0),
+                (3.0, 8.0),
+                (3.6, 6.6),
+                (5.0, 6.0),
+                (11.0, 6.0),
+            ]
+            .map(|(x, y)| at(x, y))
+            .to_vec(),
+            pop_stroke,
+        ));
+        painter.add(Shape::line(
+            [(15.0, 3.0), (21.0, 3.0), (21.0, 9.0)]
+                .map(|(x, y)| at(x, y))
+                .to_vec(),
+            pop_stroke,
+        ));
+        painter.line_segment([at(10.0, 14.0), at(21.0, 3.0)], pop_stroke);
+        if pop.clicked() {
+            actions.push(AppAction::OpenSticky(note.id));
+        }
+
         let btn_rect = Rect::from_center_size(
             Pos2::new(row.right() - 18.0, row.center().y),
             Vec2::splat(26.0),
@@ -699,7 +759,8 @@ fn note_card(
                 Sense::click(),
             )
             .on_hover_text("删除便签");
-        delete_hovered = del.hovered();
+        let delete_hovered = del.hovered();
+        action_hovered |= delete_hovered;
         if delete_hovered {
             ui.painter()
                 .rect_filled(btn_rect, 6.0, DANGER.gamma_multiply(0.18));
@@ -721,18 +782,15 @@ fn note_card(
         }
     }
 
-    if resp.hovered() && state.dragging.is_none() && !delete_hovered {
+    if resp.hovered() && state.dragging.is_none() && !action_hovered {
         ui.ctx().set_cursor_icon(CursorIcon::Grab);
     }
-    if !delete_hovered {
+    if !action_hovered {
         if resp.clicked() || resp.drag_started() {
             state.selected = Some(note.id);
         }
         if resp.drag_started() {
             state.dragging = Some(note.id);
-        }
-        if resp.double_clicked() {
-            actions.push(AppAction::OpenSticky(note.id));
         }
     }
 }
@@ -838,6 +896,7 @@ pub fn show_settings_viewport(ctx: &egui::Context, store: &SqliteStore, state: &
             .with_inner_size([440.0, 280.0])
             .with_min_inner_size([360.0, 240.0]),
         |ctx, _| {
+            crate::sticky::fix_ime_commit(ctx);
             if ctx.input(|i| i.viewport().close_requested()) {
                 state.settings_open = false;
             }

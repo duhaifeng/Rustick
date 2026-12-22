@@ -105,6 +105,10 @@ impl SqliteStore {
                 username TEXT NOT NULL,
                 password TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS groups (
+                name TEXT PRIMARY KEY NOT NULL
+            );
             "#,
         )
         .map_err(|e| StoreError::Database(e.to_string()))?;
@@ -129,6 +133,70 @@ impl SqliteStore {
             )
             .map_err(|e| StoreError::Database(e.to_string()))?;
         }
+        // 旧库里分组只写在便签上，启动时补进 groups。
+        conn.execute(
+            "INSERT OR IGNORE INTO groups (name)
+             SELECT DISTINCT group_name FROM notes
+             WHERE deleted_at IS NULL AND group_name <> ''",
+            [],
+        )
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn list_groups(&self) -> Result<Vec<String>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let mut stmt = conn
+            .prepare("SELECT name FROM groups ORDER BY name COLLATE NOCASE")
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| StoreError::Database(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn rename_group(&self, old: &str, new: &str) -> Result<(), StoreError> {
+        if old == new || new.is_empty() {
+            return Ok(());
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO groups (name) VALUES (?1)",
+            params![new],
+        )
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+        tx.execute(
+            "UPDATE notes SET group_name = ?1 WHERE group_name = ?2 AND deleted_at IS NULL",
+            params![new, old],
+        )
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+        tx.execute("DELETE FROM groups WHERE name = ?1", params![old])
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn delete_group(&self, name: &str) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        conn.execute("DELETE FROM groups WHERE name = ?1", params![name])
+            .map_err(|e| StoreError::Database(e.to_string()))?;
         Ok(())
     }
 
@@ -372,6 +440,13 @@ impl NoteStore for SqliteStore {
             .conn
             .lock()
             .map_err(|e| StoreError::Database(e.to_string()))?;
+        if note.deleted_at.is_none() && !note.group_name.is_empty() {
+            conn.execute(
+                "INSERT OR IGNORE INTO groups (name) VALUES (?1)",
+                params![note.group_name],
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        }
         conn.execute(
             "INSERT INTO notes (id, title, body, color, opacity, pinned, collapsed, created_at, updated_at, revision, deleted_at, group_name)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
@@ -718,6 +793,29 @@ mod tests {
         store.soft_delete_note(note.id).unwrap();
         assert!(store.list_notes().unwrap().is_empty());
         assert!(store.get_note(note.id).unwrap().unwrap().is_deleted());
+    }
+
+    #[test]
+    fn deleting_all_notes_keeps_group() {
+        let (_dir, store) = temp_store();
+        let mut first = Note::new("a");
+        first.group_name = "工作".into();
+        let mut second = Note::new("b");
+        second.group_name = "工作".into();
+        store.upsert_note(&first).unwrap();
+        store.upsert_note(&second).unwrap();
+        assert_eq!(store.list_groups().unwrap(), vec!["工作".to_string()]);
+
+        store.soft_delete_note(first.id).unwrap();
+        store.soft_delete_note(second.id).unwrap();
+        assert!(store.list_notes().unwrap().is_empty());
+        assert_eq!(store.list_groups().unwrap(), vec!["工作".to_string()]);
+
+        store.rename_group("工作", "生活").unwrap();
+        assert_eq!(store.list_groups().unwrap(), vec!["生活".to_string()]);
+
+        store.delete_group("生活").unwrap();
+        assert!(store.list_groups().unwrap().is_empty());
     }
 
     #[test]

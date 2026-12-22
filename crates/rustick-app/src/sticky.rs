@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use egui::ecolor::Hsva;
@@ -9,7 +9,7 @@ use egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Margin, Pos2, Rect,
     RichText, Sense, Shadow, Stroke, Ui, Vec2, ViewportBuilder, ViewportCommand, ViewportId,
 };
-use rustick_core::{Note, NoteColor, NoteStore, WindowState, MAX_OPACITY, MIN_OPACITY};
+use rustick_core::{Attachment, Note, NoteColor, NoteStore, WindowState, MAX_OPACITY, MIN_OPACITY};
 use rustick_store::SqliteStore;
 use uuid::Uuid;
 
@@ -22,6 +22,10 @@ pub struct StickyUiState {
     pub last_edit: Option<Instant>,
     pub error: Option<String>,
     pub textures: HashMap<Uuid, egui::TextureHandle>,
+    /// 选图在后台线程进行，避免文件对话框堵住界面线程。
+    image_pick_rx: Option<mpsc::Receiver<Option<PathBuf>>>,
+    image_loads: HashMap<Uuid, mpsc::Receiver<Option<egui::ColorImage>>>,
+    image_failed: HashSet<Uuid>,
     pub cached_win: WindowState,
     /// First frame applies saved size and position; later frames follow the real window.
     placed: bool,
@@ -30,6 +34,8 @@ pub struct StickyUiState {
     /// 自绘调色盘的 HSV 状态，单独保存以免灰色/黑色时丢失色相。
     picker_hsva: Hsva,
     title_editing: bool,
+    /// 在标题栏按下的位置；移动超过阈值后发一次 StartDrag。
+    drag_origin: Option<Pos2>,
     /// 开始编辑标题时的原文，Esc 放弃修改时恢复。
     title_before: String,
     /// 标题输入框真正拿到过焦点后，失焦才算退出，避免刚双击就被关掉。
@@ -46,6 +52,9 @@ impl StickyUiState {
             last_edit: None,
             error: None,
             textures: HashMap::new(),
+            image_pick_rx: None,
+            image_loads: HashMap::new(),
+            image_failed: HashSet::new(),
             cached_win: WindowState::default_for(id),
             placed: false,
             tools_open: false,
@@ -55,6 +64,7 @@ impl StickyUiState {
                 [r, g, b]
             }),
             title_editing: false,
+            drag_origin: None,
             title_before: String::new(),
             title_focus_seen: false,
             geom_dirty: false,
@@ -103,6 +113,32 @@ fn bar_tint(color: NoteColor) -> Color32 {
         b.saturating_sub(28),
         255,
     )
+}
+
+/// 部分输入法（如 fcitx5 的 windinput/qingjian）只发 Commit，不发 Enabled/Preedit。
+/// egui 文本框收不到预编辑就会丢弃这类 Commit，所以这里把它转成普通文本输入。
+/// 每个窗口（viewport）每帧开头调用一次。
+pub fn fix_ime_commit(ctx: &egui::Context) {
+    let key = Id::new(("ime-composing", ctx.viewport_id()));
+    let mut composing = ctx.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+    ctx.input_mut(|i| {
+        for event in i.events.iter_mut() {
+            match event {
+                egui::Event::Ime(egui::ImeEvent::Preedit(text)) if !text.is_empty() => {
+                    composing = true;
+                }
+                egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
+                    if !composing && !text.is_empty() {
+                        *event = egui::Event::Text(std::mem::take(text));
+                    }
+                    composing = false;
+                }
+                egui::Event::Ime(egui::ImeEvent::Disabled) => composing = false,
+                _ => {}
+            }
+        }
+    });
+    ctx.data_mut(|d| d.insert_temp(key, composing));
 }
 
 pub fn show_sticky_viewport(
@@ -159,6 +195,8 @@ pub fn show_sticky_viewport(
     let mut color_anchor: Option<Rect> = None;
 
     ctx.show_viewport_immediate(viewport_id, builder, |ctx, _class| {
+        fix_ime_commit(ctx);
+        poll_picked_image(ctx, store, state);
         if ctx.input(|i| i.viewport().close_requested()) {
             close_requested = true;
         }
@@ -175,10 +213,8 @@ pub fn show_sticky_viewport(
             })
             .inner_margin(Margin::ZERO);
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-            let (bar_rect, bar_resp) = ui.allocate_exact_size(
-                Vec2::new(ui.available_width(), bar_h),
-                Sense::click_and_drag(),
-            );
+            let (bar_rect, bar_resp) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), bar_h), Sense::click());
             ui.painter().rect_filled(
                 bar_rect,
                 CornerRadius {
@@ -189,10 +225,29 @@ pub fn show_sticky_viewport(
                 },
                 bar,
             );
-            if bar_resp.dragged() && !state.title_editing {
-                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+            // Wayland 下窗口进入系统拖动后收不到鼠标松开事件，egui 会一直认为标题栏
+            // 处于拖动中并反复触发 StartDrag，导致后续点击都变成拖窗口。
+            // 所以这里不用 egui 的 drag 状态，只在按下后移动超过阈值时发一次。
+            let (pressed, down, pos) = ctx.input(|i| {
+                (
+                    i.pointer.primary_pressed(),
+                    i.pointer.primary_down(),
+                    i.pointer.latest_pos(),
+                )
+            });
+            if pressed && bar_resp.contains_pointer() && !state.title_editing {
+                state.drag_origin = pos;
             }
-            if bar_resp.clicked() || bar_resp.double_clicked() {
+            if !down {
+                state.drag_origin = None;
+            }
+            if let (Some(origin), Some(pos)) = (state.drag_origin, pos) {
+                if origin.distance(pos) > 4.0 {
+                    state.drag_origin = None;
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+            }
+            if bar_resp.double_clicked() {
                 if !state.title_editing {
                     state.title_before.clone_from(&state.note.title);
                 }
@@ -275,7 +330,7 @@ pub fn show_sticky_viewport(
                 show_color_popup(ui, ctx, state, ink, anchor);
             }
             if let Some(anchor) = menu_anchor {
-                show_tools_popup(ui, ctx, store, state, actions, id, ink, anchor);
+                show_tools_popup(ui, ctx, state, actions, id, ink, anchor);
             }
 
             if let Some(err) = &state.error {
@@ -284,20 +339,6 @@ pub fn show_sticky_viewport(
 
             if !state.note.collapsed {
                 ui.add_space(2.0);
-                let edit_h = (ui.available_height() - 16.0).max(72.0);
-                let edit = ui.add_sized(
-                    Vec2::new(ui.available_width() - 4.0, edit_h),
-                    egui::TextEdit::multiline(&mut state.note.body)
-                        .frame(false)
-                        .text_color(ink)
-                        .font(FontId::proportional(15.5))
-                        .desired_width(f32::INFINITY)
-                        .margin(Margin::symmetric(12, 6)),
-                );
-                if edit.changed() {
-                    mark_dirty(state);
-                }
-
                 let dropped: Vec<egui::DroppedFile> = ctx.input(|i| i.raw.dropped_files.clone());
                 for file in dropped {
                     if let Some(path) = file.path {
@@ -311,7 +352,24 @@ pub fn show_sticky_viewport(
                     }
                 }
 
-                show_attachments(ui, ctx, store, state, ink);
+                let attachments = store.list_attachments(state.note.id).unwrap_or_default();
+                let (edit_h, preview_h) =
+                    split_body_heights(ui.available_height(), !attachments.is_empty());
+                let edit = ui.add_sized(
+                    Vec2::new(ui.available_width() - 4.0, edit_h),
+                    egui::TextEdit::multiline(&mut state.note.body)
+                        .frame(false)
+                        .text_color(ink)
+                        .font(FontId::proportional(15.5))
+                        .desired_width(f32::INFINITY)
+                        .margin(Margin::symmetric(12, 6)),
+                );
+                if edit.changed() {
+                    mark_dirty(state);
+                }
+                if preview_h > 0.0 {
+                    show_attachments(ui, ctx, store, state, ink, &attachments, preview_h);
+                }
             }
 
             show_resize_handles(ui, ctx, id, state.note.collapsed, ink);
@@ -707,7 +765,6 @@ fn note_color_from_picker(color: Color32) -> NoteColor {
 fn show_tools_popup(
     ui: &mut Ui,
     ctx: &egui::Context,
-    store: &SqliteStore,
     state: &mut StickyUiState,
     actions: &mut Vec<AppAction>,
     id: Uuid,
@@ -740,19 +797,20 @@ fn show_tools_popup(
                     ui.set_max_width(220.0);
                     ui.spacing_mut().item_spacing.y = 2.0;
                     if menu_row(ui, "插入图片", ink, false).clicked() {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Image", &["png", "jpg", "jpeg", "gif", "webp"])
-                            .pick_file()
-                        {
-                            match attach_image(store, &mut state.note, &path) {
-                                Ok(()) => {
-                                    state.error = None;
-                                    mark_dirty(state);
-                                }
-                                Err(e) => state.error = Some(e),
-                            }
-                        }
                         state.tools_open = false;
+                        if state.image_pick_rx.is_none() {
+                            let (tx, rx) = mpsc::channel();
+                            state.image_pick_rx = Some(rx);
+                            // 对话框会堵住调用线程。放在后台，Wayland 事件循环才能继续转。
+                            std::thread::spawn(move || {
+                                let path = rfd::FileDialog::new()
+                                    .set_title("插入图片")
+                                    .add_filter("图片", &["png", "jpg", "jpeg", "gif", "webp"])
+                                    .pick_file();
+                                let _ = tx.send(path);
+                            });
+                            ctx.request_repaint_after(Duration::from_millis(50));
+                        }
                     }
                     if menu_row(ui, "加粗", ink, false).clicked() {
                         wrap_selection_or_insert(&mut state.note.body, "**", "**");
@@ -1076,61 +1134,205 @@ fn attach_image(store: &SqliteStore, note: &mut Note, path: &PathBuf) -> Result<
     Ok(())
 }
 
+fn poll_picked_image(ctx: &egui::Context, store: &SqliteStore, state: &mut StickyUiState) {
+    let Some(rx) = state.image_pick_rx.as_ref() else {
+        return;
+    };
+    let path = match rx.try_recv() {
+        Ok(path) => path,
+        Err(mpsc::TryRecvError::Empty) => {
+            ctx.request_repaint_after(Duration::from_millis(50));
+            return;
+        }
+        Err(mpsc::TryRecvError::Disconnected) => None,
+    };
+    state.image_pick_rx = None;
+    let Some(path) = path else {
+        return;
+    };
+    match attach_image(store, &mut state.note, &path) {
+        Ok(()) => {
+            state.error = None;
+            mark_dirty(state);
+        }
+        Err(e) => state.error = Some(e),
+    }
+}
+
+/// 正文和图片预览都要落在便签可见高度里。预览以前排在正文后面，会被窗口裁掉。
+fn split_body_heights(available: f32, has_preview: bool) -> (f32, f32) {
+    if !has_preview || available <= 1.0 {
+        return (available.max(0.0), 0.0);
+    }
+    let gap = 6.0;
+    let usable = (available - gap).max(0.0);
+    let mut preview = (usable * 0.46).clamp(100.0, 220.0);
+    if preview > usable * 0.62 {
+        preview = usable * 0.62;
+    }
+    if preview < 72.0 {
+        preview = usable * 0.5;
+    }
+    ((usable - preview).max(0.0), preview)
+}
+
+fn decode_preview(bytes: &[u8], max_edge: u32) -> Option<egui::ColorImage> {
+    if max_edge == 0 || bytes.is_empty() {
+        return None;
+    }
+    let img = image::load_from_memory(bytes).ok()?;
+    let img = if img.width().max(img.height()) > max_edge {
+        img.thumbnail(max_edge, max_edge)
+    } else {
+        img
+    };
+    let rgba = img.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    if size[0] == 0 || size[1] == 0 {
+        return None;
+    }
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        size,
+        rgba.as_raw(),
+    ))
+}
+
 fn show_attachments(
     ui: &mut Ui,
     ctx: &egui::Context,
     store: &SqliteStore,
     state: &mut StickyUiState,
     ink: Color32,
+    attachments: &[Attachment],
+    preview_h: f32,
 ) {
-    let attachments = store.list_attachments(state.note.id).unwrap_or_default();
     if attachments.is_empty() {
         return;
     }
-    ui.add_space(4.0);
-    ui.label(RichText::new("附件").color(ink).small());
-    ui.horizontal_wrapped(|ui| {
-        for att in attachments {
-            let path = store.attachment_absolute_path(&att);
-            let tex = state
-                .textures
-                .entry(att.id)
-                .or_insert_with(|| load_texture(ctx, &path, att.id));
-            ui.add(egui::Image::new(egui::load::SizedTexture::from_handle(tex)).max_height(56.0));
-            if ui
-                .add(egui::Label::new(RichText::new("✕").color(ink)).sense(Sense::click()))
-                .clicked()
-            {
-                let _ = store.remove_attachment(att.id);
-                state.textures.remove(&att.id);
-                let needle = format!("attachment://{}", att.id);
-                state.note.body = state
-                    .note
-                    .body
-                    .lines()
-                    .filter(|line| !line.contains(&needle))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                mark_dirty(state);
+    let mut ready = Vec::new();
+    for (id, rx) in &state.image_loads {
+        match rx.try_recv() {
+            Ok(image) => ready.push((*id, image)),
+            Err(mpsc::TryRecvError::Disconnected) => ready.push((*id, None)),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+    for (id, image) in ready {
+        state.image_loads.remove(&id);
+        match image {
+            Some(image) => {
+                let handle = ctx.load_texture(format!("att-{id}"), image, Default::default());
+                state.textures.insert(id, handle);
+                state.image_failed.remove(&id);
+            }
+            None => {
+                state.image_failed.insert(id);
             }
         }
-    });
+    }
+    if !state.image_loads.is_empty() {
+        ctx.request_repaint_after(Duration::from_millis(50));
+    }
+
+    let max_image_h = (preview_h - 12.0).clamp(64.0, 200.0);
+    egui::ScrollArea::vertical()
+        .id_salt(("sticky-atts", state.note.id))
+        .max_height(preview_h)
+        .show(ui, |ui| {
+            for att in attachments {
+                if !state.textures.contains_key(&att.id)
+                    && !state.image_loads.contains_key(&att.id)
+                    && !state.image_failed.contains(&att.id)
+                {
+                    let path = store.attachment_absolute_path(att);
+                    let (tx, rx) = mpsc::channel();
+                    state.image_loads.insert(att.id, rx);
+                    std::thread::spawn(move || {
+                        let decoded = std::fs::read(&path)
+                            .ok()
+                            .and_then(|bytes| decode_preview(&bytes, 960));
+                        let _ = tx.send(decoded);
+                    });
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                }
+
+                ui.horizontal(|ui| {
+                    if let Some(tex) = state.textures.get(&att.id).cloned() {
+                        ui.add(
+                            egui::Image::new(egui::load::SizedTexture::from_handle(&tex))
+                                .max_width((ui.available_width() - 36.0).max(40.0))
+                                .max_height(max_image_h)
+                                .corner_radius(CornerRadius::same(8)),
+                        )
+                        .on_hover_text(&att.filename);
+                    } else if state.image_failed.contains(&att.id) {
+                        ui.label(
+                            RichText::new(format!("无法预览 {}", att.filename))
+                                .color(Color32::from_rgb(160, 30, 30))
+                                .size(13.0),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(format!("正在载入 {}", att.filename))
+                                .color(ink)
+                                .size(13.0),
+                        );
+                    }
+                    if ui
+                        .add(egui::Label::new(RichText::new("✕").color(ink)).sense(Sense::click()))
+                        .clicked()
+                    {
+                        let _ = store.remove_attachment(att.id);
+                        state.textures.remove(&att.id);
+                        state.image_loads.remove(&att.id);
+                        state.image_failed.remove(&att.id);
+                        let needle = format!("attachment://{}", att.id);
+                        state.note.body = state
+                            .note
+                            .body
+                            .lines()
+                            .filter(|line| !line.contains(&needle))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        mark_dirty(state);
+                    }
+                });
+            }
+        });
 }
 
-fn load_texture(ctx: &egui::Context, path: &PathBuf, id: Uuid) -> egui::TextureHandle {
-    let fallback = ctx.load_texture(
-        format!("att-fallback-{id}"),
-        egui::ColorImage::new([2, 2], Color32::GRAY),
-        Default::default(),
-    );
-    let Ok(bytes) = std::fs::read(path) else {
-        return fallback;
-    };
-    let Ok(img) = image::load_from_memory(&bytes) else {
-        return fallback;
-    };
-    let rgba = img.to_rgba8();
-    let size = [rgba.width() as usize, rgba.height() as usize];
-    let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-    ctx.load_texture(format!("att-{id}"), color, Default::default())
+#[cfg(test)]
+mod tests {
+    use super::{decode_preview, split_body_heights};
+
+    #[test]
+    fn image_preview_keeps_space_inside_the_note() {
+        let (edit, preview) = split_body_heights(360.0, true);
+        assert!(preview >= 100.0, "preview {preview}");
+        assert!(edit >= 72.0, "edit {edit}");
+        assert!(edit + preview <= 360.0, "edit {edit} preview {preview}");
+    }
+
+    #[test]
+    fn note_without_image_gives_the_editor_all_space() {
+        let (edit, preview) = split_body_heights(360.0, false);
+        assert_eq!(preview, 0.0);
+        assert!((edit - 360.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn preview_image_is_downscaled() {
+        let img = image::RgbaImage::from_pixel(1200, 800, image::Rgba([12, 34, 56, 255]));
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let preview = decode_preview(&bytes, 320).expect("decode");
+        assert!(preview.size[0] <= 320 && preview.size[1] <= 320);
+        assert!(preview.size[0] >= 200);
+        assert_eq!(preview.pixels.len(), preview.size[0] * preview.size[1]);
+    }
 }

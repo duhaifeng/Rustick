@@ -237,17 +237,14 @@ impl RustickApp {
         if new.is_empty() || new == old {
             return;
         }
-        let ids: Vec<Uuid> = self
-            .store
-            .list_notes()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|n| n.group_name == old)
-            .map(|n| n.id)
-            .collect();
-        for id in ids {
-            // rustick-app/src/app.rs RustickApp::set_group
-            self.set_group(id, new.clone());
+        for state in self.stickies.values_mut() {
+            if state.note.group_name == old {
+                state.note.group_name.clone_from(&new);
+            }
+        }
+        // rustick-store/src/sqlite.rs SqliteStore::rename_group
+        if let Err(e) = self.store.rename_group(&old, &new) {
+            self.status = Some(format!("分组保存失败: {e}"));
         }
     }
 
@@ -352,7 +349,16 @@ impl RustickApp {
                 AppAction::NewNote => {
                     self.create_note(true);
                 }
-                AppAction::OpenSticky(id) => self.open_sticky(id),
+                AppAction::OpenSticky(id) => {
+                    if self.stickies.contains_key(&id) {
+                        ctx.send_viewport_cmd_to(
+                            egui::ViewportId::from_hash_of(("sticky", id)),
+                            ViewportCommand::Focus,
+                        );
+                    } else {
+                        self.open_sticky(id);
+                    }
+                }
                 AppAction::HideSticky(id) => self.hide_sticky(id),
                 AppAction::DeleteNote(id) => self.delete_note(id),
                 AppAction::ShowAll => self.show_all(),
@@ -378,6 +384,10 @@ impl RustickApp {
                         .collect();
                     for id in ids {
                         self.set_group(id, String::new());
+                    }
+                    // rustick-store/src/sqlite.rs SqliteStore::delete_group
+                    if let Err(e) = self.store.delete_group(&group) {
+                        self.status = Some(format!("分组保存失败: {e}"));
                     }
                 }
                 AppAction::SetNoteText(id, title, body) => self.set_note_text(id, title, body),
@@ -445,6 +455,7 @@ impl eframe::App for RustickApp {
         }
 
         self.apply_tray(ctx);
+        crate::sticky::fix_ime_commit(ctx);
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.quit {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -489,9 +500,12 @@ impl eframe::App for RustickApp {
                     if let Some(sticky) = self.stickies.get(&note.id) {
                         note.title.clone_from(&sticky.note.title);
                         note.body.clone_from(&sticky.note.body);
+                        note.group_name.clone_from(&sticky.note.group_name);
                     }
                 }
-                show_manager(ui, &notes, &mut self.manager, &mut actions);
+                // rustick-store/src/sqlite.rs SqliteStore::list_groups
+                let groups = self.store.list_groups().unwrap_or_default();
+                show_manager(ui, &notes, &groups, &mut self.manager, &mut actions);
             } else {
                 ui.vertical_centered(|ui| {
                     ui.add_space(40.0);

@@ -13,6 +13,16 @@ fn main() -> eframe::Result {
     let db_path = default_db_path().expect("resolve db path");
     let store = SqliteStore::open(&db_path).expect("open database");
 
+    // GNOME Wayland 不向 fcitx5 提供 input-method 协议，原生 Wayland 窗口无法用 fcitx5 输入中文。
+    // 检测到 fcitx 时改走 XWayland（XIM）；设置 RUSTICK_WAYLAND=1 可强制使用原生 Wayland。
+    if std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && std::env::var_os("RUSTICK_WAYLAND").is_none()
+        && std::env::var("XMODIFIERS").is_ok_and(|v| v.contains("fcitx"))
+    {
+        std::env::remove_var("WAYLAND_DISPLAY");
+        std::env::set_var("WINIT_UNIX_BACKEND", "x11");
+    }
+
     // Root viewport must stay mapped on Wayland/X11; hiding it can exit the event loop.
     // Desktop-first UX minimizes the manager when the tray is available (see app update).
     let (rgba, width, height) = tray::sticky_icon_rgba();

@@ -150,8 +150,8 @@ impl WindowState {
             note_id,
             pos_x: 120.0,
             pos_y: 120.0,
-            width: 280.0,
-            height: 240.0,
+            width: 560.0,
+            height: 480.0,
             open: true,
         }
     }
