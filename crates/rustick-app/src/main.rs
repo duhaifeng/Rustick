@@ -1,6 +1,8 @@
 mod app;
 mod format_bar;
 mod i18n;
+#[cfg(target_os = "macos")]
+mod macos;
 mod manager;
 mod md;
 mod sticky;

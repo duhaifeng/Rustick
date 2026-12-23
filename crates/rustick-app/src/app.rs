@@ -556,6 +556,8 @@ impl eframe::App for RustickApp {
 
         self.apply_tray(ctx);
         crate::sticky::fix_ime_commit(ctx);
+        #[cfg(target_os = "macos")]
+        crate::macos::sync(ctx);
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.quit {
             // 关掉管理器等于退出整个应用，便签窗口一并结束。
