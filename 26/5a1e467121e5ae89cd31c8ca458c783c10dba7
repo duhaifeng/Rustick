@@ -1,0 +1,32 @@
+crates/rustick-app/Cargo.toml
+  s_3b63a65afe7f11::t_f2ddf4b75b96c8 30-43
+crates/rustick-app/src/main.rs
+  s_3b63a65afe7f11::t_fc627af1ad2f04 4-5
+crates/rustick-app/src/app.rs
+  s_3b63a65afe7f11::t_e14cd07b165dbf 559-560
+crates/rustick-app/src/macos.rs
+  s_3b63a65afe7f11::t_0ccefa73216496 34
+  s_3b63a65afe7f11::t_24c3304998ca82 1-4,8-14,17-33,35-90,96,117-145,147-153
+  s_3b63a65afe7f11::t_469f786a5725a8 5-7
+  s_3b63a65afe7f11::t_55ac3b395e959f 91-95,97-116
+  s_3b63a65afe7f11::t_48fead735506ec 15-16,161-175
+  s_3b63a65afe7f11::t_0bf2671db28a58 146,154-160
+Cargo.lock
+  s_3b63a65afe7f11::t_4da1ca9426a9f5 3329-3331
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "265a1e467121e5ae89cd31c8ca458c783c10dba7",
+  "prompts": {},
+  "sessions": {
+    "s_3b63a65afe7f11": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "6678308f-935c-465a-8381-f05e4125b20e",
+        "model": "grok-4.7"
+      },
+      "human_author": "duhaifeng <duhaifeng@jd.com>"
+    }
+  }
+}
