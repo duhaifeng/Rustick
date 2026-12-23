@@ -1,0 +1,74 @@
+crates/rustick-app/src/manager.rs
+  s_07f24bd60fb7aa::t_e15e7543c20ec5 1139-1140
+  s_07f24bd60fb7aa::t_d888c6ff3cc860 593-608
+  s_07f24bd60fb7aa::t_306876590504cc 91
+  s_07f24bd60fb7aa::t_fac25a7a32b50c 59-60
+  s_07f24bd60fb7aa::t_b1c1866e34ab9f 398-404,428-441,448-462
+  s_07f24bd60fb7aa::t_5d24aa1bffed18 904,908,910,913-926,931-932,935,942-943
+  s_07f24bd60fb7aa::t_03064d8e215ddb 1117
+  s_07f24bd60fb7aa::t_47b53539908745 1030
+  s_07f24bd60fb7aa::t_559f916f28eb7b 1196-1204
+  s_07f24bd60fb7aa::t_9d2a7d88694ffe 1214-1217
+  s_07f24bd60fb7aa::t_b03a48b82d35a1 837
+  s_07f24bd60fb7aa::t_256822e1afe1d6 801-803
+  s_07f24bd60fb7aa::t_13443a6e02f635 296,306
+  s_07f24bd60fb7aa::t_8b235c8318bc88 162
+  s_07f24bd60fb7aa::t_2ffe8d0bb970f2 939,941,944-952,954-957,959,961,967
+  s_07f24bd60fb7aa::t_560ef93185a40a 427,1041-1059
+  s_07f24bd60fb7aa::t_e700fb5ed281ce 405-410,412-426
+  s_07f24bd60fb7aa::t_c73edf7642403f 887
+  s_07f24bd60fb7aa::t_229c6f389728f6 911,928,933-934
+  s_07f24bd60fb7aa::t_c49edce4f3e850 1019
+  s_07f24bd60fb7aa::t_614db227b34bc9 846-852
+  s_07f24bd60fb7aa::t_255e026faba651 463
+crates/rustick-core/src/model.rs
+  s_07f24bd60fb7aa::t_dc446ee08f3e53 62-67
+  s_07f24bd60fb7aa::t_d9bac1b3c1bd2c 86-87
+crates/rustick-store/tests/smoke_basic.rs
+  s_07f24bd60fb7aa::t_904af2cf17bdd2 172-191
+crates/rustick-app/src/sticky.rs
+  s_07f24bd60fb7aa::t_ff492d2f86522d 253
+  s_07f24bd60fb7aa::t_f6cdade85218e8 1296-1298
+  s_07f24bd60fb7aa::t_3c02b46dd61ce2 345-354
+  s_07f24bd60fb7aa::t_05d5e13a6209e8 1497-1500
+  s_07f24bd60fb7aa::t_2c20c82d8d42aa 787-802,804-815
+  s_07f24bd60fb7aa::t_ae68f09923d7bc 1479-1487
+  s_07f24bd60fb7aa::t_a62daf6f2e3a56 1393
+  s_07f24bd60fb7aa::t_d517f97354935e 1420-1421
+crates/rustick-store/src/sqlite.rs
+  s_07f24bd60fb7aa::t_1e507551891bee 1044-1085
+  s_07f24bd60fb7aa::t_224db309db8d23 585
+  s_07f24bd60fb7aa::t_d65cecfdc8c94d 606-607,618-620,634-635
+  s_07f24bd60fb7aa::t_7787e0bc61dda5 173-175,300-354
+  s_07f24bd60fb7aa::t_581b90215fb07e 129-130,132-136,147-172
+  s_07f24bd60fb7aa::t_308ad682fc9d6c 564-567
+  s_07f24bd60fb7aa::t_89e3c3c85e53c3 535-536,540
+  s_07f24bd60fb7aa::t_ca84634a2e775c 77-79
+  s_07f24bd60fb7aa::t_d50a760969bbda 541
+crates/rustick-app/src/app.rs
+  s_07f24bd60fb7aa::t_be141cf615e89c 30-32
+  s_07f24bd60fb7aa::t_53bb1c63d65880 285-287
+  s_07f24bd60fb7aa::t_56791c760f59bb 591-592
+  s_07f24bd60fb7aa::t_420c6357a9eeb4 301-303
+  s_07f24bd60fb7aa::t_d12eeae47f43a8 320-322,324-326
+  s_07f24bd60fb7aa::t_8d831ce9ff3aee 315-319,323,327-356
+  s_07f24bd60fb7aa::t_6fb5c001cc8a72 475-476
+  s_07f24bd60fb7aa::t_ef41d6f3d42bfb 173-175
+  s_07f24bd60fb7aa::t_cb987a32e306bc 264-265,268,276
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "21fd3b01127e449257a658b24f8fc6f554e18e99",
+  "prompts": {},
+  "sessions": {
+    "s_07f24bd60fb7aa": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "fc015348-5094-416d-99dd-6999f34fc3f2",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "duhaifeng <duhaifeng@jd.com>"
+    }
+  }
+}
