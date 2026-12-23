@@ -1,0 +1,82 @@
+packaging/icon.svg
+  s_96cef32b04148d::t_d668f95e720c12 1-35
+crates/rustick-store/tests/smoke_basic.rs
+  s_bd2b1fa1eb9f72::t_a0830bfeeb8fb8 113-114,122-123
+crates/rustick-app/src/sticky.rs
+  s_96cef32b04148d::t_513e1e3a8a3615 84-88,117-118,402,407,448,469,489,1383,1438
+  s_96cef32b04148d::t_e8aa38a65f7830 1060
+  s_96cef32b04148d::t_9eccfca9ba5b74 1466
+  s_bd2b1fa1eb9f72::t_02f349330238bf 1380
+crates/rustick-app/src/app.rs
+  s_bd2b1fa1eb9f72::t_02f349330238bf 50,429-430
+  s_bd2b1fa1eb9f72::t_56e8c357c88354 48-49
+  s_bd2b1fa1eb9f72::t_3ac1f7fa4c55f6 443-444
+packaging/tray.svg
+  s_96cef32b04148d::t_7cd416287b481c 1-8
+crates/rustick-app/src/tray.rs
+  s_bd2b1fa1eb9f72::t_02f349330238bf 13-14,20-22,27,29-31,40,51-57,86,90-99,103-104,128-129,145-184
+  s_96cef32b04148d::t_e8aa38a65f7830 80,188-196,200-212,215-224
+  s_bd2b1fa1eb9f72::t_9f07d9c0fe2809 185-186
+crates/rustick-app/src/manager.rs
+  s_bd2b1fa1eb9f72::t_a49906b8559628 74
+  s_bd2b1fa1eb9f72::t_7b28c0dbd785b3 224,241
+  s_96cef32b04148d::t_258ffa8a98264c 164-165
+  s_bd2b1fa1eb9f72::t_02f349330238bf 11,102,104,106-111,114-142,167-184,202-213,216,234,279,358,1030,1156-1157,1170-1181,1183-1198,1200-1212,1216-1238,1240-1243,1248,1250-1261,1263-1264,1266,1269-1275,1278
+  s_bd2b1fa1eb9f72::t_8899bb8d9143c1 21
+  s_bd2b1fa1eb9f72::t_b21d5333f0ed6f 96,103,105,112-113,143
+  s_bd2b1fa1eb9f72::t_ff2b28714917af 214-215,217
+  s_bd2b1fa1eb9f72::t_6591792b7fb1ba 10,12,22-28,144
+  s_96cef32b04148d::t_513e1e3a8a3615 231-233,235-236,254-255,278,303,310-311,313,324,336-337,347,349,355-357,359-360,381,392,396,449,460,466,471,475,493,495,545,549-551,555-557,567-568,580,596,692,731,738,741-742,744-750,774,822,919,934,941-942,1168-1169
+  s_96cef32b04148d::t_9eccfca9ba5b74 1109
+  s_bd2b1fa1eb9f72::t_a36bf0a5636b2f 44
+  s_bd2b1fa1eb9f72::t_fbc16640ae6764 1249
+  s_bd2b1fa1eb9f72::t_5dc7883dd98c42 243,1199,1214-1215,1244-1247,1267-1268,1276-1277,1279-1287,1289-1336,1338-1359,1361-1376,1378
+  s_bd2b1fa1eb9f72::t_eeac626d42a178 145,218-223,225-230,237-240,242,1165
+README.md
+  s_96cef32b04148d::t_e8aa38a65f7830 57
+crates/rustick-core/src/lib.rs
+  s_bd2b1fa1eb9f72::t_ec47f155d047a4 6-9
+crates/rustick-app/src/main.rs
+  s_96cef32b04148d::t_513e1e3a8a3615 4,43-47
+  s_96cef32b04148d::t_e8aa38a65f7830 29
+package-mac.sh
+  s_96cef32b04148d::t_e8aa38a65f7830 3,37
+crates/rustick-core/src/model.rs
+  s_bd2b1fa1eb9f72::t_8cdf995167e896 160-163,171-173,183-192,194
+crates/rustick-app/src/theme.rs
+  s_bd2b1fa1eb9f72::t_02f349330238bf 6-7,23,40-44,272,278-287
+  s_96cef32b04148d::t_258ffa8a98264c 45-46,50-58
+  s_96cef32b04148d::t_f97cb69525ac40 47-49
+  s_96cef32b04148d::t_9eccfca9ba5b74 220,307
+  s_bd2b1fa1eb9f72::t_23a1aa07eeaade 3-5,24-34,59-193,209-219,241,243,270-271,273-277,288-289,292-293,298,309-326
+  s_96cef32b04148d::t_654dae5adde03a 1-2,8-22,35-39,194-208,221-240,242,244-269,294-297,299-306,308,327-330
+  s_bd2b1fa1eb9f72::t_b87f2535aa7b30 290-291
+crates/rustick-store/src/sqlite.rs
+  s_bd2b1fa1eb9f72::t_3cdeaff39a1341 106-108
+  s_bd2b1fa1eb9f72::t_02ba410158093a 761,764,774-778,785-786,792,798-799
+  s_bd2b1fa1eb9f72::t_66e0805a13ef29 138-167
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "833e1f672ed681e2ed1616cca07c10023f4004cb",
+  "prompts": {},
+  "sessions": {
+    "s_96cef32b04148d": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "6317ad0f-5661-49ce-be57-cecb3401d825",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "duhaifeng <duhaifeng@jd.com>"
+    },
+    "s_bd2b1fa1eb9f72": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "ac7aad9f-c0ff-4fd3-81c3-c605c13c2e6e",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "duhaifeng <duhaifeng@jd.com>"
+    }
+  }
+}
