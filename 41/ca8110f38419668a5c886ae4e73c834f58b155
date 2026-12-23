@@ -1,0 +1,21 @@
+Cargo.toml
+  s_fda8e910ffcd8a::t_e29e32d851a6f1 10
+Cargo.lock
+  s_fda8e910ffcd8a::t_6802165743adfe 3320,3340,3350
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "41ca8110f38419668a5c886ae4e73c834f58b155",
+  "prompts": {},
+  "sessions": {
+    "s_fda8e910ffcd8a": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "7cede242-adbe-42a9-9724-3a772278e861",
+        "model": "grok-4.7"
+      },
+      "human_author": "duhaifeng <duhaifeng@jd.com>"
+    }
+  }
+}
