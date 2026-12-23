@@ -1,0 +1,20 @@
+crates/rustick-app/src/macos.rs
+  s_3b63a65afe7f11::t_107109e9f8f02a 2,9,13-15,33,35,38,51-66,118,137-176,197-198,200,204-233,251-286
+  s_3b63a65afe7f11::t_86ce6b1f8f520f 287
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "1116bd264dc09023e8de656f35cbf3f6af257c24",
+  "prompts": {},
+  "sessions": {
+    "s_3b63a65afe7f11": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "6678308f-935c-465a-8381-f05e4125b20e",
+        "model": "grok-4.7"
+      },
+      "human_author": "duhaifeng <duhaifeng@jd.com>"
+    }
+  }
+}
