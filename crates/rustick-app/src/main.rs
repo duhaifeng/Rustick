@@ -37,7 +37,9 @@ fn main() -> eframe::Result {
                 width,
                 height,
             })
-            .with_visible(true),
+            .with_visible(true)
+            // 子窗口的透明通道取决于首个 GL 配置；根窗口不透明时便签圆角外会变成黑边。
+            .with_transparent(true),
         // Wayland: eglSwapBuffers with vsync blocks the whole UI thread waiting for a
         // frame callback on minimized/occluded surfaces (root manager is minimized in
         // tray mode), freezing every sticky window. Stack trace confirmed this.

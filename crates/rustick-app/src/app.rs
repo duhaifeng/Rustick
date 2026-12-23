@@ -505,7 +505,14 @@ impl eframe::App for RustickApp {
                 }
                 // rustick-store/src/sqlite.rs SqliteStore::list_groups
                 let groups = self.store.list_groups().unwrap_or_default();
-                show_manager(ui, &notes, &groups, &mut self.manager, &mut actions);
+                show_manager(
+                    ui,
+                    &notes,
+                    &groups,
+                    &self.store,
+                    &mut self.manager,
+                    &mut actions,
+                );
             } else {
                 ui.vertical_centered(|ui| {
                     ui.add_space(40.0);
@@ -529,6 +536,31 @@ impl eframe::App for RustickApp {
             }
         }
 
+        let preview_note = self
+            .stickies
+            .iter()
+            .find(|(_, state)| state.preview.image.is_some())
+            .map(|(id, _)| *id);
+        if let Some(note_id) = preview_note {
+            if let Some(state) = self.stickies.get_mut(&note_id) {
+                crate::sticky::show_image_preview(
+                    ctx,
+                    &self.store,
+                    note_id,
+                    &mut state.preview,
+                );
+            }
+        } else if let Some(note_id) = self.manager.edit_note {
+            if self.manager.preview.image.is_some() {
+                crate::sticky::show_image_preview(
+                    ctx,
+                    &self.store,
+                    note_id,
+                    &mut self.manager.preview,
+                );
+            }
+        }
+
         self.handle_actions(actions, ctx);
 
         // Poll tray + autosave timers; keep this slow to stay light on CPU.
@@ -541,6 +573,11 @@ impl eframe::App for RustickApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.flush_all();
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // 便签圆角外侧依赖透明清屏；默认深灰在不透明窗口上会显示成黑框。
+        [0.0, 0.0, 0.0, 0.0]
     }
 }
 

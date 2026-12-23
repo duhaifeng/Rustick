@@ -1,4 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, Layout, Margin, Pos2, Rect, RichText,
@@ -10,7 +12,10 @@ use rustick_store::SqliteStore;
 use uuid::Uuid;
 
 use crate::app::AppAction;
-use crate::sticky::{ink_on, paper_rgb};
+use crate::sticky::{
+    decode_preview, ink_on, paper_rgb, parse_body_parts, parts_to_body, remove_image_markdown,
+    thumbnail_max_size, BodyPart, ImagePreview,
+};
 
 const ACCENT: Color32 = Color32::from_rgb(0xE0, 0xA1, 0x1B);
 const DANGER: Color32 = Color32::from_rgb(0xD6, 0x45, 0x45);
@@ -29,7 +34,7 @@ pub struct ManagerState {
     pub status: Option<String>,
     pub settings_open: bool,
     selected: Option<Uuid>,
-    edit_note: Option<Uuid>,
+    pub(crate) edit_note: Option<Uuid>,
     edit_title: String,
     edit_body: String,
     /// 标题获得焦点时的原文，Esc 用它放弃修改。
@@ -42,6 +47,10 @@ pub struct ManagerState {
     drop_targets: Vec<(Rect, DropTarget)>,
     new_group_for: Option<Uuid>,
     new_group_name: String,
+    textures: HashMap<Uuid, egui::TextureHandle>,
+    image_loads: HashMap<Uuid, mpsc::Receiver<Option<egui::ColorImage>>>,
+    image_failed: HashSet<Uuid>,
+    pub preview: ImagePreview,
 }
 
 impl ManagerState {
@@ -66,6 +75,10 @@ impl ManagerState {
             drop_targets: Vec::new(),
             new_group_for: None,
             new_group_name: String::new(),
+            textures: HashMap::new(),
+            image_loads: HashMap::new(),
+            image_failed: HashSet::new(),
+            preview: ImagePreview::new(),
         }
     }
 
@@ -79,6 +92,7 @@ pub fn show_manager(
     ui: &mut egui::Ui,
     notes: &[Note],
     groups: &[String],
+    store: &SqliteStore,
     state: &mut ManagerState,
     actions: &mut Vec<AppAction>,
 ) {
@@ -255,7 +269,7 @@ pub fn show_manager(
                 .fill(pane_fill)
                 .inner_margin(Margin::symmetric(28, 20)),
         )
-        .show_inside(ui, |ui| show_preview(ui, selected, state, actions));
+        .show_inside(ui, |ui| show_preview(ui, selected, store, state, actions));
 
     // 拖动：跟随指针的提示 + 目标高亮 + 松开后落位
     if let Some(id) = state.dragging {
@@ -681,6 +695,11 @@ fn note_card(
         .lines()
         .find(|l| !l.trim().is_empty())
         .unwrap_or_default();
+    let first_line = if first_line.contains("attachment://") {
+        "图片"
+    } else {
+        first_line
+    };
     clipped.text(
         text_area.left_top() + Vec2::new(0.0, 31.0),
         Align2::LEFT_TOP,
@@ -799,6 +818,7 @@ fn note_card(
 fn show_preview(
     ui: &mut egui::Ui,
     note: Option<&Note>,
+    store: &SqliteStore,
     state: &mut ManagerState,
     actions: &mut Vec<AppAction>,
 ) {
@@ -815,6 +835,10 @@ fn show_preview(
         state.edit_title.clone_from(&note.title);
         state.edit_body.clone_from(&note.body);
         state.title_origin.clone_from(&note.title);
+        state.preview.close();
+    }
+    if state.preview.image.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.preview.close();
     }
     let ink = ink_on(note.color);
     let weak = ink.gamma_multiply(0.55);
@@ -859,19 +883,164 @@ fn show_preview(
         .color(weak),
     );
     ui.add_space(8.0);
+
+    let ctx = ui.ctx().clone();
+    let mut ready = Vec::new();
+    for (id, rx) in &state.image_loads {
+        match rx.try_recv() {
+            Ok(image) => ready.push((*id, image)),
+            Err(mpsc::TryRecvError::Disconnected) => ready.push((*id, None)),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+    for (id, image) in ready {
+        state.image_loads.remove(&id);
+        match image {
+            Some(image) => {
+                let handle = ctx.load_texture(format!("mgr-att-{id}"), image, Default::default());
+                state.textures.insert(id, handle);
+                state.image_failed.remove(&id);
+            }
+            None => {
+                state.image_failed.insert(id);
+            }
+        }
+    }
+    if !state.image_loads.is_empty() {
+        ctx.request_repaint_after(Duration::from_millis(50));
+    }
+
+    let attachments = store.list_attachments(note.id).unwrap_or_default();
+    let mut parts = parse_body_parts(&state.edit_body);
+    let only_text = parts.len() == 1;
+    let mut delete_id = None;
     let edit_h = ui.available_height().max(80.0);
-    let body = ui.add_sized(
-        Vec2::new(ui.available_width(), edit_h),
-        egui::TextEdit::multiline(&mut state.edit_body)
-            .hint_text(RichText::new("写点什么").color(weak))
-            .font(egui::FontId::proportional(15.5))
-            .text_color(ink)
-            .frame(false)
-            .desired_width(f32::INFINITY)
-            .margin(Margin::symmetric(0, 4)),
-    );
-    changed |= body.changed();
-    focused |= body.has_focus();
+    egui::ScrollArea::vertical()
+        .id_salt(("manager-body", note.id))
+        .auto_shrink([false, false])
+        .max_height(edit_h)
+        .show(ui, |ui| {
+            for index in 0..parts.len() {
+                match &parts[index] {
+                    BodyPart::Text(_) => {
+                        let mut text = match &parts[index] {
+                            BodyPart::Text(text) => text.clone(),
+                            BodyPart::Image { .. } => String::new(),
+                        };
+                        let rows = if only_text {
+                            8
+                        } else {
+                            text.lines().count().max(1)
+                        };
+                        let mut edit = egui::TextEdit::multiline(&mut text)
+                            .id(egui::Id::new(("manager-text", note.id, index)))
+                            .frame(false)
+                            .text_color(ink)
+                            .font(egui::FontId::proportional(15.5))
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(rows)
+                            .margin(Margin::symmetric(0, 4));
+                        if only_text {
+                            edit = edit
+                                .hint_text(RichText::new("写点什么").color(weak))
+                                .min_size(Vec2::new(ui.available_width(), edit_h));
+                        }
+                        let resp = ui.add(edit);
+                        if resp.changed() {
+                            parts[index] = BodyPart::Text(text.clone());
+                            changed = true;
+                        }
+                        if resp.has_focus() {
+                            focused = true;
+                            let local = egui::TextEdit::load_state(ui.ctx(), resp.id)
+                                .and_then(|edit_state| edit_state.cursor.char_range())
+                                .map(|range| range.primary.index)
+                                .unwrap_or(text.chars().count());
+                            if index > 0
+                                && local == 0
+                                && ui.input(|input| input.key_pressed(egui::Key::Backspace))
+                            {
+                                if let BodyPart::Image { id, .. } = parts[index - 1] {
+                                    delete_id = Some(id);
+                                }
+                            }
+                        }
+                    }
+                    BodyPart::Image { id, .. } => {
+                        let id = *id;
+                        if !state.textures.contains_key(&id)
+                            && !state.image_loads.contains_key(&id)
+                            && !state.image_failed.contains(&id)
+                        {
+                            if let Some(att) = attachments.iter().find(|att| att.id == id) {
+                                let path = store.attachment_absolute_path(att);
+                                let (tx, rx) = mpsc::channel();
+                                state.image_loads.insert(id, rx);
+                                std::thread::spawn(move || {
+                                    let decoded = std::fs::read(&path)
+                                        .ok()
+                                        .and_then(|bytes| decode_preview(&bytes, 960));
+                                    let _ = tx.send(decoded);
+                                });
+                                ctx.request_repaint_after(Duration::from_millis(50));
+                            } else {
+                                state.image_failed.insert(id);
+                            }
+                        }
+                        ui.horizontal(|ui| {
+                            if let Some(tex) = state.textures.get(&id).cloned() {
+                                let image = ui
+                                    .add(
+                                        egui::Image::new(egui::load::SizedTexture::from_handle(
+                                            &tex,
+                                        ))
+                                        .max_width(thumbnail_max_size(ui.available_width() - 36.0).x)
+                                        .max_height(thumbnail_max_size(ui.available_width() - 36.0).y)
+                                        .corner_radius(CornerRadius::same(8))
+                                        .sense(Sense::click()),
+                                    )
+                                    .on_hover_text("单击查看原图");
+                                if image.clicked() {
+                                    state.preview.open(id);
+                                }
+                            } else if state.image_failed.contains(&id) {
+                                ui.label(
+                                    RichText::new("无法显示这张图片")
+                                        .color(Color32::from_rgb(160, 30, 30))
+                                        .size(13.0),
+                                );
+                            } else {
+                                ui.label(RichText::new("正在载入图片").color(ink).size(13.0));
+                            }
+                            if ui
+                                .add_sized(
+                                    Vec2::splat(28.0),
+                                    egui::Button::new(RichText::new("✕").color(ink)).frame(false),
+                                )
+                                .on_hover_text("删除图片")
+                                .clicked()
+                            {
+                                delete_id = Some(id);
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+    if let Some(id) = delete_id {
+        let _ = store.remove_attachment(id);
+        state.textures.remove(&id);
+        state.image_loads.remove(&id);
+        state.image_failed.remove(&id);
+        if state.preview.image == Some(id) {
+            state.preview.close();
+        }
+        remove_image_markdown(&mut state.edit_body, id);
+        changed = true;
+    } else if changed {
+        state.edit_body = parts_to_body(&parts);
+    }
     if changed {
         actions.push(AppAction::SetNoteText(
             note.id,

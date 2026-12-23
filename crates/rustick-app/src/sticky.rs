@@ -9,7 +9,7 @@ use egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Margin, Pos2, Rect,
     RichText, Sense, Shadow, Stroke, Ui, Vec2, ViewportBuilder, ViewportCommand, ViewportId,
 };
-use rustick_core::{Attachment, Note, NoteColor, NoteStore, WindowState, MAX_OPACITY, MIN_OPACITY};
+use rustick_core::{Note, NoteColor, NoteStore, WindowState, MAX_OPACITY, MIN_OPACITY};
 use rustick_store::SqliteStore;
 use uuid::Uuid;
 
@@ -26,6 +26,10 @@ pub struct StickyUiState {
     image_pick_rx: Option<mpsc::Receiver<Option<PathBuf>>>,
     image_loads: HashMap<Uuid, mpsc::Receiver<Option<egui::ColorImage>>>,
     image_failed: HashSet<Uuid>,
+    /// 正文里的光标位置，按字符计。点菜单时输入框会失焦，插入图片仍用这个位置。
+    body_cursor: usize,
+    /// 双击后要按原始大小查看的附件。
+    pub preview: ImagePreview,
     pub cached_win: WindowState,
     /// First frame applies saved size and position; later frames follow the real window.
     placed: bool,
@@ -46,6 +50,7 @@ impl StickyUiState {
     pub fn from_note(note: Note) -> Self {
         let id = note.id;
         let note_color = note.color;
+        let body_cursor = note.body.chars().count();
         Self {
             note,
             dirty: false,
@@ -55,6 +60,8 @@ impl StickyUiState {
             image_pick_rx: None,
             image_loads: HashMap::new(),
             image_failed: HashSet::new(),
+            body_cursor,
+            preview: ImagePreview::new(),
             cached_win: WindowState::default_for(id),
             placed: false,
             tools_open: false,
@@ -197,20 +204,17 @@ pub fn show_sticky_viewport(
     ctx.show_viewport_immediate(viewport_id, builder, |ctx, _class| {
         fix_ime_commit(ctx);
         poll_picked_image(ctx, store, state);
+        if state.preview.image.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            state.preview.close();
+        }
         if ctx.input(|i| i.viewport().close_requested()) {
             close_requested = true;
         }
 
+        // 阴影画在窗口外侧，会被裁成一圈黑边，所以这里只铺圆角色纸。
         let frame = Frame::new()
             .fill(paper)
-            .stroke(Stroke::new(1.0_f32, Color32::from_black_alpha(36)))
             .corner_radius(CornerRadius::same(12))
-            .shadow(Shadow {
-                offset: [0, 8],
-                blur: 22,
-                spread: 0,
-                color: Color32::from_black_alpha(48),
-            })
             .inner_margin(Margin::ZERO);
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
             let (bar_rect, bar_resp) =
@@ -342,7 +346,7 @@ pub fn show_sticky_viewport(
                 let dropped: Vec<egui::DroppedFile> = ctx.input(|i| i.raw.dropped_files.clone());
                 for file in dropped {
                     if let Some(path) = file.path {
-                        match attach_image(store, &mut state.note, &path) {
+                        match attach_image(store, &mut state.note, &path, state.body_cursor) {
                             Ok(()) => {
                                 state.error = None;
                                 mark_dirty(state);
@@ -352,24 +356,7 @@ pub fn show_sticky_viewport(
                     }
                 }
 
-                let attachments = store.list_attachments(state.note.id).unwrap_or_default();
-                let (edit_h, preview_h) =
-                    split_body_heights(ui.available_height(), !attachments.is_empty());
-                let edit = ui.add_sized(
-                    Vec2::new(ui.available_width() - 4.0, edit_h),
-                    egui::TextEdit::multiline(&mut state.note.body)
-                        .frame(false)
-                        .text_color(ink)
-                        .font(FontId::proportional(15.5))
-                        .desired_width(f32::INFINITY)
-                        .margin(Margin::symmetric(12, 6)),
-                );
-                if edit.changed() {
-                    mark_dirty(state);
-                }
-                if preview_h > 0.0 {
-                    show_attachments(ui, ctx, store, state, ink, &attachments, preview_h);
-                }
+                show_note_body(ui, ctx, store, state, ink);
             }
 
             show_resize_handles(ui, ctx, id, state.note.collapsed, ink);
@@ -1115,7 +1102,12 @@ fn wrap_selection_or_insert(body: &mut String, left: &str, right: &str) {
     body.push_str(right);
 }
 
-fn attach_image(store: &SqliteStore, note: &mut Note, path: &PathBuf) -> Result<(), String> {
+fn attach_image(
+    store: &SqliteStore,
+    note: &mut Note,
+    path: &PathBuf,
+    cursor: usize,
+) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let filename = path
         .file_name()
@@ -1125,13 +1117,161 @@ fn attach_image(store: &SqliteStore, note: &mut Note, path: &PathBuf) -> Result<
     let att = store
         .add_attachment(note.id, &filename, "", &bytes)
         .map_err(|e| e.to_string())?;
-    let md = Note::attachment_markdown(att.id, &filename);
-    if !note.body.is_empty() && !note.body.ends_with('\n') {
-        note.body.push('\n');
-    }
-    note.body.push_str(&md);
-    note.body.push('\n');
+    insert_image_markdown(&mut note.body, cursor, att.id, &filename);
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum BodyPart {
+    Text(String),
+    Image { id: Uuid, markdown: String },
+}
+
+/// 原图弹窗的加载与关闭状态。管理器预览和便签共用。
+pub struct ImagePreview {
+    pub image: Option<Uuid>,
+    pub(crate) load: Option<mpsc::Receiver<Option<egui::ColorImage>>>,
+    pub(crate) texture: Option<egui::TextureHandle>,
+    pub(crate) failed: bool,
+    pub(crate) focused: bool,
+    zoom: f32,
+    pan: Vec2,
+    /// 打开预览的那一次点击还没松开时，不能当成“点空白关闭”。
+    ignore_click_close: bool,
+}
+
+impl ImagePreview {
+    pub fn new() -> Self {
+        Self {
+            image: None,
+            load: None,
+            texture: None,
+            failed: false,
+            focused: false,
+            zoom: 1.0,
+            pan: Vec2::ZERO,
+            ignore_click_close: false,
+        }
+    }
+
+    pub fn open(&mut self, id: Uuid) {
+        self.image = Some(id);
+        self.load = None;
+        self.texture = None;
+        self.failed = false;
+        self.focused = false;
+        self.zoom = 1.0;
+        self.pan = Vec2::ZERO;
+        self.ignore_click_close = true;
+    }
+
+    pub fn close(&mut self) {
+        self.image = None;
+        self.load = None;
+        self.texture = None;
+        self.failed = false;
+        self.focused = false;
+        self.zoom = 1.0;
+        self.pan = Vec2::ZERO;
+        self.ignore_click_close = false;
+    }
+}
+
+fn clamp_preview_zoom(zoom: f32) -> f32 {
+    zoom.clamp(0.2, 8.0)
+}
+
+/// 缩略图在便签和管理器里用同一套上限，避免弹出前后大小不一致。
+pub(crate) fn thumbnail_max_size(available_width: f32) -> Vec2 {
+    Vec2::new(available_width.max(40.0).min(420.0), 220.0)
+}
+
+fn preview_zoom_from_slider(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    clamp_preview_zoom(0.2 * (8.0_f32 / 0.2).powf(1.0 - t))
+}
+
+fn preview_slider_from_zoom(zoom: f32) -> f32 {
+    let zoom = clamp_preview_zoom(zoom);
+    1.0 - (zoom / 0.2).ln() / (8.0_f32 / 0.2).ln()
+}
+
+fn next_attachment_markdown(body: &str, from: usize) -> Option<(usize, usize, Uuid)> {
+    let mut search = from;
+    while let Some(rel) = body[search..].find("![") {
+        let start = search + rel;
+        let after = &body[start + 2..];
+        let Some(mid) = after.find("](attachment://") else {
+            search = start + 2;
+            continue;
+        };
+        let id_start = start + 2 + mid + "](attachment://".len();
+        let Some(end_rel) = body[id_start..].find(')') else {
+            return None;
+        };
+        let id_text = &body[id_start..id_start + end_rel];
+        if let Ok(id) = Uuid::parse_str(id_text) {
+            return Some((start, id_start + end_rel + 1, id));
+        }
+        search = start + 2;
+    }
+    None
+}
+
+pub(crate) fn parse_body_parts(body: &str) -> Vec<BodyPart> {
+    let mut parts = Vec::new();
+    let mut cursor = 0;
+    while let Some((start, end, id)) = next_attachment_markdown(body, cursor) {
+        parts.push(BodyPart::Text(body[cursor..start].to_string()));
+        parts.push(BodyPart::Image {
+            id,
+            markdown: body[start..end].to_string(),
+        });
+        cursor = end;
+    }
+    parts.push(BodyPart::Text(body[cursor..].to_string()));
+    parts
+}
+
+pub(crate) fn parts_to_body(parts: &[BodyPart]) -> String {
+    let mut body = String::new();
+    for part in parts {
+        match part {
+            BodyPart::Text(text) => body.push_str(text),
+            BodyPart::Image { markdown, .. } => body.push_str(markdown),
+        }
+    }
+    body
+}
+
+fn insert_image_markdown(body: &mut String, cursor: usize, id: Uuid, filename: &str) {
+    let markdown = Note::attachment_markdown(id, filename);
+    let cursor = cursor.min(body.chars().count());
+    let byte = body
+        .char_indices()
+        .nth(cursor)
+        .map(|(index, _)| index)
+        .unwrap_or(body.len());
+    let mut insert = String::new();
+    if byte > 0 && !body[..byte].ends_with('\n') {
+        insert.push('\n');
+    }
+    insert.push_str(&markdown);
+    if byte == body.len() || !body[byte..].starts_with('\n') {
+        insert.push('\n');
+    }
+    body.insert_str(byte, &insert);
+}
+
+pub(crate) fn remove_image_markdown(body: &mut String, id: Uuid) {
+    let mut from = 0;
+    while let Some((start, end, found)) = next_attachment_markdown(body, from) {
+        if found == id {
+            body.replace_range(start..end, "");
+            return;
+        }
+        from = end;
+    }
 }
 
 fn poll_picked_image(ctx: &egui::Context, store: &SqliteStore, state: &mut StickyUiState) {
@@ -1150,7 +1290,7 @@ fn poll_picked_image(ctx: &egui::Context, store: &SqliteStore, state: &mut Stick
     let Some(path) = path else {
         return;
     };
-    match attach_image(store, &mut state.note, &path) {
+    match attach_image(store, &mut state.note, &path, state.body_cursor) {
         Ok(()) => {
             state.error = None;
             mark_dirty(state);
@@ -1159,24 +1299,7 @@ fn poll_picked_image(ctx: &egui::Context, store: &SqliteStore, state: &mut Stick
     }
 }
 
-/// 正文和图片预览都要落在便签可见高度里。预览以前排在正文后面，会被窗口裁掉。
-fn split_body_heights(available: f32, has_preview: bool) -> (f32, f32) {
-    if !has_preview || available <= 1.0 {
-        return (available.max(0.0), 0.0);
-    }
-    let gap = 6.0;
-    let usable = (available - gap).max(0.0);
-    let mut preview = (usable * 0.46).clamp(100.0, 220.0);
-    if preview > usable * 0.62 {
-        preview = usable * 0.62;
-    }
-    if preview < 72.0 {
-        preview = usable * 0.5;
-    }
-    ((usable - preview).max(0.0), preview)
-}
-
-fn decode_preview(bytes: &[u8], max_edge: u32) -> Option<egui::ColorImage> {
+pub(crate) fn decode_preview(bytes: &[u8], max_edge: u32) -> Option<egui::ColorImage> {
     if max_edge == 0 || bytes.is_empty() {
         return None;
     }
@@ -1197,18 +1320,13 @@ fn decode_preview(bytes: &[u8], max_edge: u32) -> Option<egui::ColorImage> {
     ))
 }
 
-fn show_attachments(
+fn show_note_body(
     ui: &mut Ui,
     ctx: &egui::Context,
     store: &SqliteStore,
     state: &mut StickyUiState,
     ink: Color32,
-    attachments: &[Attachment],
-    preview_h: f32,
 ) {
-    if attachments.is_empty() {
-        return;
-    }
     let mut ready = Vec::new();
     for (id, rx) in &state.image_loads {
         match rx.try_recv() {
@@ -1234,90 +1352,414 @@ fn show_attachments(
         ctx.request_repaint_after(Duration::from_millis(50));
     }
 
-    let max_image_h = (preview_h - 12.0).clamp(64.0, 200.0);
-    egui::ScrollArea::vertical()
-        .id_salt(("sticky-atts", state.note.id))
-        .max_height(preview_h)
-        .show(ui, |ui| {
-            for att in attachments {
-                if !state.textures.contains_key(&att.id)
-                    && !state.image_loads.contains_key(&att.id)
-                    && !state.image_failed.contains(&att.id)
-                {
-                    let path = store.attachment_absolute_path(att);
-                    let (tx, rx) = mpsc::channel();
-                    state.image_loads.insert(att.id, rx);
-                    std::thread::spawn(move || {
-                        let decoded = std::fs::read(&path)
-                            .ok()
-                            .and_then(|bytes| decode_preview(&bytes, 960));
-                        let _ = tx.send(decoded);
-                    });
-                    ctx.request_repaint_after(Duration::from_millis(50));
-                }
+    let attachments = store.list_attachments(state.note.id).unwrap_or_default();
+    let mut parts = parse_body_parts(&state.note.body);
+    let mut body_changed = false;
+    let mut delete_id = None;
+    let only_text = parts.len() == 1;
+    let body_h = ui.available_height().max(72.0);
 
-                ui.horizontal(|ui| {
-                    if let Some(tex) = state.textures.get(&att.id).cloned() {
-                        ui.add(
-                            egui::Image::new(egui::load::SizedTexture::from_handle(&tex))
-                                .max_width((ui.available_width() - 36.0).max(40.0))
-                                .max_height(max_image_h)
-                                .corner_radius(CornerRadius::same(8)),
-                        )
-                        .on_hover_text(&att.filename);
-                    } else if state.image_failed.contains(&att.id) {
-                        ui.label(
-                            RichText::new(format!("无法预览 {}", att.filename))
-                                .color(Color32::from_rgb(160, 30, 30))
-                                .size(13.0),
-                        );
-                    } else {
-                        ui.label(
-                            RichText::new(format!("正在载入 {}", att.filename))
-                                .color(ink)
-                                .size(13.0),
-                        );
+    egui::ScrollArea::vertical()
+        .id_salt(("sticky-body", state.note.id))
+        .auto_shrink([false, false])
+        .max_height(body_h)
+        .show(ui, |ui| {
+            for index in 0..parts.len() {
+                match &parts[index] {
+                    BodyPart::Text(_) => {
+                        let mut text = match &parts[index] {
+                            BodyPart::Text(text) => text.clone(),
+                            BodyPart::Image { .. } => String::new(),
+                        };
+                        let edit_id = Id::new(("sticky-text", state.note.id, index));
+                        let rows = if only_text {
+                            8
+                        } else {
+                            text.lines().count().max(1)
+                        };
+                        let mut edit = egui::TextEdit::multiline(&mut text)
+                            .id(edit_id)
+                            .frame(false)
+                            .text_color(ink)
+                            .font(FontId::proportional(15.5))
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(rows)
+                            .margin(Margin::symmetric(12, 4));
+                        if only_text {
+                            edit = edit.min_size(Vec2::new(ui.available_width(), body_h));
+                        }
+                        let resp = ui.add(edit);
+                        if resp.changed() {
+                            parts[index] = BodyPart::Text(text.clone());
+                            body_changed = true;
+                        }
+                        if resp.has_focus() {
+                            let local = egui::TextEdit::load_state(ctx, resp.id)
+                                .and_then(|edit_state| edit_state.cursor.char_range())
+                                .map(|range| range.primary.index)
+                                .unwrap_or(text.chars().count());
+                            let mut cursor = 0;
+                            for part in parts.iter().take(index) {
+                                cursor += match part {
+                                    BodyPart::Text(part_text) => part_text.chars().count(),
+                                    BodyPart::Image { markdown, .. } => markdown.chars().count(),
+                                };
+                            }
+                            state.body_cursor = cursor + local;
+                            if index > 0
+                                && local == 0
+                                && ui.input(|input| input.key_pressed(egui::Key::Backspace))
+                            {
+                                if let BodyPart::Image { id, .. } = parts[index - 1] {
+                                    delete_id = Some(id);
+                                }
+                            }
+                        }
                     }
-                    if ui
-                        .add(egui::Label::new(RichText::new("✕").color(ink)).sense(Sense::click()))
-                        .clicked()
-                    {
-                        let _ = store.remove_attachment(att.id);
-                        state.textures.remove(&att.id);
-                        state.image_loads.remove(&att.id);
-                        state.image_failed.remove(&att.id);
-                        let needle = format!("attachment://{}", att.id);
-                        state.note.body = state
-                            .note
-                            .body
-                            .lines()
-                            .filter(|line| !line.contains(&needle))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        mark_dirty(state);
+                    BodyPart::Image { id, .. } => {
+                        let id = *id;
+                        if !state.textures.contains_key(&id)
+                            && !state.image_loads.contains_key(&id)
+                            && !state.image_failed.contains(&id)
+                        {
+                            if let Some(att) = attachments.iter().find(|att| att.id == id) {
+                                let path = store.attachment_absolute_path(att);
+                                let (tx, rx) = mpsc::channel();
+                                state.image_loads.insert(id, rx);
+                                std::thread::spawn(move || {
+                                    let decoded = std::fs::read(&path)
+                                        .ok()
+                                        .and_then(|bytes| decode_preview(&bytes, 960));
+                                    let _ = tx.send(decoded);
+                                });
+                                ctx.request_repaint_after(Duration::from_millis(50));
+                            } else {
+                                state.image_failed.insert(id);
+                            }
+                        }
+
+                        ui.horizontal(|ui| {
+                            ui.add_space(12.0);
+                            if let Some(tex) = state.textures.get(&id).cloned() {
+                                let image = ui
+                                    .add(
+                                        egui::Image::new(egui::load::SizedTexture::from_handle(
+                                            &tex,
+                                        ))
+                                        .max_width(thumbnail_max_size(ui.available_width() - 44.0).x)
+                                        .max_height(thumbnail_max_size(ui.available_width() - 44.0).y)
+                                        .corner_radius(CornerRadius::same(8))
+                                        .sense(Sense::click()),
+                                    )
+                                    .on_hover_text("单击查看原图");
+                                if image.clicked() {
+                                    state.preview.open(id);
+                                }
+                            } else if state.image_failed.contains(&id) {
+                                ui.label(
+                                    RichText::new("无法显示这张图片")
+                                        .color(Color32::from_rgb(160, 30, 30))
+                                        .size(13.0),
+                                );
+                            } else {
+                                ui.label(RichText::new("正在载入图片").color(ink).size(13.0));
+                            }
+                            if ui
+                                .add_sized(
+                                    Vec2::splat(28.0),
+                                    egui::Button::new(RichText::new("✕").color(ink)).frame(false),
+                                )
+                                .on_hover_text("删除图片")
+                                .clicked()
+                            {
+                                delete_id = Some(id);
+                            }
+                        });
                     }
-                });
+                }
             }
         });
+
+    if body_changed {
+        state.note.body = parts_to_body(&parts);
+        mark_dirty(state);
+    }
+    if let Some(id) = delete_id {
+        let _ = store.remove_attachment(id);
+        state.textures.remove(&id);
+        state.image_loads.remove(&id);
+        state.image_failed.remove(&id);
+        if state.preview.image == Some(id) {
+            state.preview.close();
+        }
+        remove_image_markdown(&mut state.note.body, id);
+        mark_dirty(state);
+    }
+}
+
+pub fn show_image_preview(
+    ctx: &egui::Context,
+    store: &SqliteStore,
+    note_id: Uuid,
+    preview: &mut ImagePreview,
+) {
+    let Some(att_id) = preview.image else {
+        return;
+    };
+    if preview.texture.is_none() && preview.load.is_none() && !preview.failed {
+        let path = store
+            .list_attachments(note_id)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|att| att.id == att_id)
+            .map(|att| store.attachment_absolute_path(&att));
+        if let Some(path) = path {
+            let (tx, rx) = mpsc::channel();
+            preview.load = Some(rx);
+            std::thread::spawn(move || {
+                let decoded = std::fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| decode_preview(&bytes, u32::MAX));
+                let _ = tx.send(decoded);
+            });
+        } else {
+            preview.failed = true;
+        }
+    }
+    if let Some(rx) = preview.load.as_ref() {
+        match rx.try_recv() {
+            Ok(Some(image)) => {
+                preview.texture = Some(ctx.load_texture(
+                    format!("att-original-{att_id}"),
+                    image,
+                    Default::default(),
+                ));
+                preview.load = None;
+            }
+            Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                preview.failed = true;
+                preview.load = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
+    }
+
+    let monitor = ctx
+        .input(|i| i.viewport().monitor_size)
+        .unwrap_or(Vec2::new(1280.0, 800.0));
+    let mut close = false;
+    let raise = !preview.focused;
+    ctx.show_viewport_immediate(
+        ViewportId::from_hash_of("rustick-image-preview"),
+        ViewportBuilder::default()
+            .with_title("图片预览")
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_fullscreen(true)
+            .with_inner_size([monitor.x, monitor.y]),
+        |ctx, _| {
+            if raise {
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+            }
+            if ctx.input(|i| i.viewport().focused) == Some(true) {
+                preview.focused = true;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested()) {
+                close = true;
+            }
+            let frame = Frame::new().fill(Color32::from_black_alpha(80));
+            egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+                let mut image_rect = None;
+                if let Some(tex) = preview.texture.clone() {
+                    let pixels = tex.size_vec2();
+                    let native = pixels / ctx.pixels_per_point().max(0.1);
+                    let zoom_delta = ui.input(|i| i.zoom_delta());
+                    let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                    let mut factor = zoom_delta;
+                    if (factor - 1.0).abs() < f32::EPSILON && scroll != 0.0 {
+                        factor = (scroll * 0.0018).exp();
+                    }
+                    if (factor - 1.0).abs() > f32::EPSILON {
+                        preview.zoom = clamp_preview_zoom(preview.zoom * factor);
+                    }
+                    let draw = native * preview.zoom;
+                    let view = ui.max_rect();
+                    let limit = (draw + view.size()) * 0.5;
+                    preview.pan.x = preview.pan.x.clamp(-limit.x, limit.x);
+                    preview.pan.y = preview.pan.y.clamp(-limit.y, limit.y);
+                    let image_pos = view.center() - draw * 0.5 + preview.pan;
+                    let rect = Rect::from_min_size(image_pos, draw);
+                    let resp = ui.put(
+                        rect,
+                        egui::Image::new(egui::load::SizedTexture::from_handle(&tex))
+                            .fit_to_exact_size(draw)
+                            .corner_radius(CornerRadius::same(8))
+                            .sense(Sense::click_and_drag()),
+                    );
+                    if resp.dragged() {
+                        preview.pan += resp.drag_delta();
+                    }
+                    image_rect = Some(resp.rect);
+                } else if preview.failed {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            RichText::new("无法显示原图")
+                                .color(Color32::WHITE)
+                                .size(16.0),
+                        );
+                    });
+                } else {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            RichText::new("正在载入原图")
+                                .color(Color32::WHITE)
+                                .size(16.0),
+                        );
+                    });
+                }
+
+                let close_size = 56.0;
+                let close_margin = 24.0;
+                let close_btn = Rect::from_min_size(
+                    Pos2::new(
+                        ui.max_rect().right() - close_margin - close_size,
+                        ui.max_rect().top() + close_margin,
+                    ),
+                    Vec2::splat(close_size),
+                );
+                let close_resp = ui.interact(
+                    close_btn,
+                    Id::new("rustick-preview-close"),
+                    Sense::click(),
+                );
+                let close_fill = if close_resp.hovered() {
+                    Color32::from_white_alpha(235)
+                } else {
+                    Color32::from_white_alpha(205)
+                };
+                ui.painter()
+                    .circle_filled(close_btn.center(), close_size * 0.5, close_fill);
+                let arm = 12.0;
+                let stroke = Stroke::new(3.0_f32, Color32::from_rgb(28, 28, 28));
+                let c = close_btn.center();
+                ui.painter().line_segment(
+                    [c + Vec2::new(-arm, -arm), c + Vec2::new(arm, arm)],
+                    stroke,
+                );
+                ui.painter().line_segment(
+                    [c + Vec2::new(arm, -arm), c + Vec2::new(-arm, arm)],
+                    stroke,
+                );
+                if close_resp.clicked() {
+                    close = true;
+                }
+
+                let slider_h = 200.0;
+                let slider_w = 18.0;
+                let slider = Rect::from_min_size(
+                    Pos2::new(
+                        ui.max_rect().right() - 28.0 - slider_w,
+                        ui.max_rect().center().y - slider_h * 0.5,
+                    ),
+                    Vec2::new(slider_w, slider_h),
+                );
+                let slider_resp = ui.interact(
+                    slider.expand(8.0),
+                    Id::new("rustick-preview-zoom"),
+                    Sense::click_and_drag(),
+                );
+                if slider_resp.dragged() || slider_resp.clicked() {
+                    if let Some(pos) = slider_resp.interact_pointer_pos() {
+                        let t = ((pos.y - slider.top()) / slider_h).clamp(0.0, 1.0);
+                        preview.zoom = preview_zoom_from_slider(t);
+                    }
+                }
+                let track = Rect::from_center_size(slider.center(), Vec2::new(6.0, slider_h));
+                ui.painter().rect_filled(
+                    track,
+                    CornerRadius::same(3),
+                    Color32::from_white_alpha(90),
+                );
+                let handle_t = preview_slider_from_zoom(preview.zoom);
+                let handle_y = slider.top() + handle_t * slider_h;
+                ui.painter().circle_filled(
+                    Pos2::new(slider.center().x, handle_y),
+                    9.0,
+                    Color32::from_white_alpha(230),
+                );
+
+                let pointer_busy = ui.input(|i| i.pointer.any_down() || i.pointer.primary_clicked());
+                if preview.ignore_click_close {
+                    if !pointer_busy {
+                        preview.ignore_click_close = false;
+                    }
+                } else {
+                    let clicked = ui.input(|i| i.pointer.primary_clicked());
+                    let dragged =
+                        ui.input(|i| i.pointer.any_down() && i.pointer.is_decidedly_dragging());
+                    let pos = ui.input(|i| i.pointer.interact_pos());
+                    if clicked && !dragged {
+                        let on_image = image_rect
+                            .zip(pos)
+                            .is_some_and(|(rect, pos)| rect.contains(pos));
+                        let on_close = pos.is_some_and(|pos| close_btn.contains(pos));
+                        let on_slider = pos.is_some_and(|pos| slider.expand(8.0).contains(pos));
+                        if !on_image && !on_close && !on_slider {
+                            close = true;
+                        }
+                    }
+                }
+            });
+        },
+    );
+
+    if close {
+        preview.close();
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_preview, split_body_heights};
+    use super::{
+        clamp_preview_zoom, decode_preview, insert_image_markdown, parse_body_parts,
+        preview_slider_from_zoom, preview_zoom_from_slider, remove_image_markdown, BodyPart,
+    };
+    use uuid::Uuid;
 
     #[test]
-    fn image_preview_keeps_space_inside_the_note() {
-        let (edit, preview) = split_body_heights(360.0, true);
-        assert!(preview >= 100.0, "preview {preview}");
-        assert!(edit >= 72.0, "edit {edit}");
-        assert!(edit + preview <= 360.0, "edit {edit} preview {preview}");
+    fn image_markdown_is_inserted_at_the_cursor() {
+        let mut body = "上文\n下文".to_string();
+        let cursor = "上文\n".chars().count();
+        let id = Uuid::nil();
+        insert_image_markdown(&mut body, cursor, id, "a.png");
+        let parts = parse_body_parts(&body);
+        assert!(
+            matches!(&parts[0], BodyPart::Text(text) if text.contains("上文")),
+            "{parts:?}"
+        );
+        assert!(
+            matches!(&parts[1], BodyPart::Image { id: got, .. } if *got == id),
+            "{parts:?}"
+        );
+        assert!(
+            matches!(parts.last(), Some(BodyPart::Text(text)) if text.contains("下文")),
+            "{parts:?}"
+        );
     }
 
     #[test]
-    fn note_without_image_gives_the_editor_all_space() {
-        let (edit, preview) = split_body_heights(360.0, false);
-        assert_eq!(preview, 0.0);
-        assert!((edit - 360.0).abs() < 0.1);
+    fn removing_image_keeps_surrounding_text() {
+        let mut body = "上文\n下文".to_string();
+        let id = Uuid::nil();
+        insert_image_markdown(&mut body, "上文\n".chars().count(), id, "a.png");
+        remove_image_markdown(&mut body, id);
+        assert!(!body.contains("attachment://"), "{body}");
+        assert!(body.contains("上文"), "{body}");
+        assert!(body.contains("下文"), "{body}");
     }
 
     #[test]
@@ -1334,5 +1776,21 @@ mod tests {
         assert!(preview.size[0] <= 320 && preview.size[1] <= 320);
         assert!(preview.size[0] >= 200);
         assert_eq!(preview.pixels.len(), preview.size[0] * preview.size[1]);
+    }
+
+    #[test]
+    fn preview_zoom_stays_within_range() {
+        assert_eq!(clamp_preview_zoom(1.0), 1.0);
+        assert_eq!(clamp_preview_zoom(0.01), 0.2);
+        assert_eq!(clamp_preview_zoom(20.0), 8.0);
+    }
+
+    #[test]
+    fn preview_slider_maps_top_to_zoom_in_and_bottom_to_zoom_out() {
+        assert!((preview_zoom_from_slider(0.0) - 8.0).abs() < 0.001);
+        assert!((preview_zoom_from_slider(1.0) - 0.2).abs() < 0.001);
+        let zoom = 1.0;
+        let restored = preview_zoom_from_slider(preview_slider_from_zoom(zoom));
+        assert!((restored - zoom).abs() < 0.001, "{restored}");
     }
 }
