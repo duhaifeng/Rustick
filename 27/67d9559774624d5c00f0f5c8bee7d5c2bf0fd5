@@ -1,0 +1,47 @@
+crates/rustick-app/src/theme.rs
+  s_559c3ec63a4e81::t_4bf5c091f417d3 525
+  s_559c3ec63a4e81::t_58df80e46ef995 95-96,103-105
+  s_559c3ec63a4e81::t_63f383f3286bbc 97-98,154-156,160,163,175-177,179,401,517-519,544,546
+  s_559c3ec63a4e81::t_e13f79bd12fc6a 406-418
+  s_559c3ec63a4e81::t_455c47c52c5b4b 178
+  s_559c3ec63a4e81::t_a2d6450bea0844 494-516,520-524,526-527
+  s_559c3ec63a4e81::t_8a3f08c6f487b8 106-107
+  s_559c3ec63a4e81::t_a2b1be40d8d084 493
+crates/rustick-app/src/md.rs
+  s_559c3ec63a4e81::t_a115854082c4c1 1080-1084,1092
+  s_559c3ec63a4e81::t_2ec78c10e94cd1 243,245-271
+  s_559c3ec63a4e81::t_eca915783ef931 1085-1091
+  s_559c3ec63a4e81::t_693524305ea653 244,272-273
+crates/rustick-app/src/sticky.rs
+  s_559c3ec63a4e81::t_ccdc47900ec886 1959,2041-2069
+  s_559c3ec63a4e81::t_6b989ea761fe85 1921-1958,2070-2071
+  s_559c3ec63a4e81::t_48f8f3f85363a7 2002-2040
+  s_559c3ec63a4e81::t_0bb44fb733460a 1960-2001
+  s_559c3ec63a4e81::t_829e098c2bd99f 1920
+crates/rustick-app/src/format_bar.rs
+  s_559c3ec63a4e81::t_dca124daf5b595 925-938
+  s_559c3ec63a4e81::t_b0325cf1a74669 102-125
+  s_559c3ec63a4e81::t_63f383f3286bbc 278,351-353,390-392,440,456,482
+  s_559c3ec63a4e81::t_1a208fef51c8f5 157-175
+  s_559c3ec63a4e81::t_c8246dc4bb95d2 854-870,874-879,881-884,886-907,909-914,939-941
+  s_559c3ec63a4e81::t_76ab51f4c567b7 885
+  s_559c3ec63a4e81::t_5c20d30e46cdc0 920-924
+  s_559c3ec63a4e81::t_7843dceaf6ac8f 871-873,880,908,915-919
+  s_559c3ec63a4e81::t_ec533a051950c8 942-987
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "2767d9559774624d5c00f0f5c8bee7d5c2bf0fd5",
+  "prompts": {},
+  "sessions": {
+    "s_559c3ec63a4e81": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "d9c6e67b-6e3d-403f-9044-b6029c8ed053",
+        "model": "grok-4.7"
+      },
+      "human_author": "duhaifeng <duhaifeng@jd.com>"
+    }
+  }
+}
