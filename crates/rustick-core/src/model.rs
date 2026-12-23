@@ -59,6 +59,12 @@ pub struct Note {
     pub deleted_at: Option<DateTime<Utc>>,
     /// Empty means the note is not in a group.
     pub group_name: String,
+    /// Locked notes can be viewed, moved, and deleted, but not edited.
+    #[serde(default)]
+    pub readonly: bool,
+    /// Position inside `group_name`. Smaller values appear first.
+    #[serde(default)]
+    pub sort_order: i64,
 }
 
 impl Note {
@@ -77,6 +83,8 @@ impl Note {
             revision: 1,
             deleted_at: None,
             group_name: String::new(),
+            readonly: false,
+            sort_order: 0,
         }
     }
 

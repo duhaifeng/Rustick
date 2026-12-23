@@ -250,7 +250,7 @@ pub fn show_sticky_viewport(
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                 }
             }
-            if bar_resp.double_clicked() {
+            if bar_resp.double_clicked() && !state.note.readonly {
                 if !state.title_editing {
                     state.title_before.clone_from(&state.note.title);
                 }
@@ -342,15 +342,17 @@ pub fn show_sticky_viewport(
 
             if !state.note.collapsed {
                 ui.add_space(2.0);
-                let dropped: Vec<egui::DroppedFile> = ctx.input(|i| i.raw.dropped_files.clone());
-                for file in dropped {
-                    if let Some(path) = file.path {
-                        match attach_image(store, &mut state.note, &path, state.body_cursor) {
-                            Ok(()) => {
-                                state.error = None;
-                                mark_dirty(state);
+                if !state.note.readonly {
+                    let dropped: Vec<egui::DroppedFile> = ctx.input(|i| i.raw.dropped_files.clone());
+                    for file in dropped {
+                        if let Some(path) = file.path {
+                            match attach_image(store, &mut state.note, &path, state.body_cursor) {
+                                Ok(()) => {
+                                    state.error = None;
+                                    mark_dirty(state);
+                                }
+                                Err(e) => state.error = Some(e),
                             }
-                            Err(e) => state.error = Some(e),
                         }
                     }
                 }
@@ -782,34 +784,36 @@ fn show_tools_popup(
                     ui.set_min_width(200.0);
                     ui.set_max_width(220.0);
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    if menu_row(ui, tr("插入图片", "Insert Image"), ink, false).clicked() {
-                        state.tools_open = false;
-                        if state.image_pick_rx.is_none() {
-                            let (tx, rx) = mpsc::channel();
-                            state.image_pick_rx = Some(rx);
-                            // 对话框会堵住调用线程。放在后台，Wayland 事件循环才能继续转。
-                            std::thread::spawn(move || {
-                                let path = rfd::FileDialog::new()
-                                    .set_title(tr("插入图片", "Insert Image"))
-                                    .add_filter(tr("图片", "Images"), &["png", "jpg", "jpeg", "gif", "webp"])
-                                    .pick_file();
-                                let _ = tx.send(path);
-                            });
-                            ctx.request_repaint_after(Duration::from_millis(50));
+                    if !state.note.readonly {
+                        if menu_row(ui, tr("插入图片", "Insert Image"), ink, false).clicked() {
+                            state.tools_open = false;
+                            if state.image_pick_rx.is_none() {
+                                let (tx, rx) = mpsc::channel();
+                                state.image_pick_rx = Some(rx);
+                                // 对话框会堵住调用线程。放在后台，Wayland 事件循环才能继续转。
+                                std::thread::spawn(move || {
+                                    let path = rfd::FileDialog::new()
+                                        .set_title(tr("插入图片", "Insert Image"))
+                                        .add_filter(tr("图片", "Images"), &["png", "jpg", "jpeg", "gif", "webp"])
+                                        .pick_file();
+                                    let _ = tx.send(path);
+                                });
+                                ctx.request_repaint_after(Duration::from_millis(50));
+                            }
                         }
+                        if menu_row(ui, tr("加粗", "Bold"), ink, false).clicked() {
+                            wrap_selection_or_insert(&mut state.note.body, "**", "**");
+                            mark_dirty(state);
+                            state.tools_open = false;
+                        }
+                        if menu_row(ui, tr("列表", "List"), ink, false).clicked() {
+                            state.note.body.push_str("\n- ");
+                            mark_dirty(state);
+                            state.tools_open = false;
+                        }
+                        menu_rule(ui);
+                        ui.add_space(2.0);
                     }
-                    if menu_row(ui, tr("加粗", "Bold"), ink, false).clicked() {
-                        wrap_selection_or_insert(&mut state.note.body, "**", "**");
-                        mark_dirty(state);
-                        state.tools_open = false;
-                    }
-                    if menu_row(ui, tr("列表", "List"), ink, false).clicked() {
-                        state.note.body.push_str("\n- ");
-                        mark_dirty(state);
-                        state.tools_open = false;
-                    }
-                    menu_rule(ui);
-                    ui.add_space(2.0);
                     ui.label(RichText::new(tr("透明度", "Opacity")).color(ink).size(13.0));
                     if opacity_slider(ui, &mut state.note.opacity, ink) {
                         let o = state.note.opacity;
@@ -1289,6 +1293,9 @@ fn poll_picked_image(ctx: &egui::Context, store: &SqliteStore, state: &mut Stick
     let Some(path) = path else {
         return;
     };
+    if state.note.readonly {
+        return;
+    }
     match attach_image(store, &mut state.note, &path, state.body_cursor) {
         Ok(()) => {
             state.error = None;
@@ -1383,6 +1390,7 @@ fn show_note_body(
                             .font(crate::theme::note_text())
                             .desired_width(f32::INFINITY)
                             .desired_rows(rows)
+                            .interactive(!state.note.readonly)
                             .margin(Margin::symmetric(16, 8));
                         if only_text {
                             edit = edit.min_size(Vec2::new(ui.available_width(), body_h));
@@ -1409,7 +1417,8 @@ fn show_note_body(
                                 };
                             }
                             state.body_cursor = cursor + local;
-                            if index > 0
+                            if !state.note.readonly
+                                && index > 0
                                 && local == 0
                                 && ui.input(|input| input.key_pressed(egui::Key::Backspace))
                             {
@@ -1467,13 +1476,15 @@ fn show_note_body(
                             } else {
                                 ui.label(RichText::new(tr("正在载入图片", "Loading image")).color(ink).size(13.0));
                             }
-                            if ui
-                                .add_sized(
-                                    Vec2::splat(28.0),
-                                    egui::Button::new(RichText::new("×").size(18.0).color(ink)).frame(false),
-                                )
-                                .on_hover_text(tr("删除图片", "Remove image"))
-                                .clicked()
+                            if !state.note.readonly
+                                && ui
+                                    .add_sized(
+                                        Vec2::splat(28.0),
+                                        egui::Button::new(RichText::new("×").size(18.0).color(ink))
+                                            .frame(false),
+                                    )
+                                    .on_hover_text(tr("删除图片", "Remove image"))
+                                    .clicked()
                             {
                                 delete_id = Some(id);
                             }
@@ -1483,6 +1494,10 @@ fn show_note_body(
             }
         });
 
+    if state.note.readonly {
+        body_changed = false;
+        delete_id = None;
+    }
     if body_changed {
         state.note.body = parts_to_body(&parts);
         mark_dirty(state);

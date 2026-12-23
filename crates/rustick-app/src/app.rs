@@ -27,6 +27,9 @@ pub enum AppAction {
     RenameGroup(String, String),
     /// 管理器预览里改标题或正文。
     SetNoteText(Uuid, String, String),
+    SetReadonly(Uuid, bool),
+    /// 同分组内把便签插到 `before` 前面；`before` 为空则放到组尾。
+    ReorderNote(Uuid, Option<Uuid>),
     ExportNotes,
     ImportNotes,
     Quit,
@@ -167,7 +170,9 @@ impl RustickApp {
     }
 
     fn create_note(&mut self, open: bool) -> Uuid {
-        let note = Note::new("");
+        let mut note = Note::new("");
+        // rustick-store/src/sqlite.rs SqliteStore::prepend_sort_order
+        note.sort_order = self.store.prepend_sort_order("").unwrap_or(0);
         let id = note.id;
         if let Err(e) = self.store.upsert_note(&note) {
             self.status = Some(format!("{}: {e}", tr("创建失败", "Create failed")));
@@ -256,8 +261,11 @@ impl RustickApp {
     }
 
     fn set_group(&mut self, id: Uuid, group: String) {
+        // rustick-store/src/sqlite.rs SqliteStore::prepend_sort_order
+        let sort_order = self.store.prepend_sort_order(&group).unwrap_or(0);
         if let Some(state) = self.stickies.get_mut(&id) {
             state.note.group_name = group;
+            state.note.sort_order = sort_order;
             flush_note(&self.store, state);
             return;
         }
@@ -265,6 +273,7 @@ impl RustickApp {
             return;
         };
         note.group_name = group;
+        note.sort_order = sort_order;
         note.touch();
         if let Err(e) = self.store.upsert_note(&note) {
             self.status = Some(format!("{}: {e}", tr("分组保存失败", "Saving group failed")));
@@ -273,6 +282,9 @@ impl RustickApp {
 
     fn set_note_text(&mut self, id: Uuid, title: String, body: String) {
         if let Some(state) = self.stickies.get_mut(&id) {
+            if state.note.readonly {
+                return;
+            }
             if state.note.title == title && state.note.body == body {
                 return;
             }
@@ -286,6 +298,9 @@ impl RustickApp {
         let Ok(Some(mut note)) = self.store.get_note(id) else {
             return;
         };
+        if note.readonly {
+            return;
+        }
         if note.title == title && note.body == body {
             return;
         }
@@ -294,6 +309,48 @@ impl RustickApp {
         note.touch();
         if let Err(err) = self.store.upsert_note(&note) {
             self.status = Some(format!("{}: {err}", tr("保存失败", "Save failed")));
+        }
+    }
+
+    fn set_readonly(&mut self, id: Uuid, readonly: bool) {
+        if let Some(state) = self.stickies.get_mut(&id) {
+            if state.note.readonly == readonly {
+                return;
+            }
+            if state.dirty {
+                flush_note(&self.store, state);
+            }
+            state.note.readonly = readonly;
+            if let Err(e) = self.store.upsert_note(&state.note) {
+                self.status = Some(format!("{}: {e}", tr("保存失败", "Save failed")));
+            }
+            return;
+        }
+        let Ok(Some(mut note)) = self.store.get_note(id) else {
+            return;
+        };
+        if note.readonly == readonly {
+            return;
+        }
+        note.readonly = readonly;
+        if let Err(e) = self.store.upsert_note(&note) {
+            self.status = Some(format!("{}: {e}", tr("保存失败", "Save failed")));
+        }
+    }
+
+    fn reorder_note(&mut self, id: Uuid, before: Option<Uuid>) {
+        // rustick-store/src/sqlite.rs SqliteStore::reorder_note
+        if let Err(e) = self.store.reorder_note(id, before) {
+            self.status = Some(format!("{}: {e}", tr("排序保存失败", "Saving order failed")));
+            return;
+        }
+        let Ok(notes) = self.store.list_notes() else {
+            return;
+        };
+        for note in notes {
+            if let Some(state) = self.stickies.get_mut(&note.id) {
+                state.note.sort_order = note.sort_order;
+            }
         }
     }
 
@@ -415,6 +472,8 @@ impl RustickApp {
                     }
                 }
                 AppAction::SetNoteText(id, title, body) => self.set_note_text(id, title, body),
+                AppAction::SetReadonly(id, readonly) => self.set_readonly(id, readonly),
+                AppAction::ReorderNote(id, before) => self.reorder_note(id, before),
                 AppAction::ExportNotes => self.export_notes(),
                 AppAction::ImportNotes => self.import_notes(),
                 AppAction::Quit => {
@@ -529,6 +588,8 @@ impl eframe::App for RustickApp {
                         note.title.clone_from(&sticky.note.title);
                         note.body.clone_from(&sticky.note.body);
                         note.group_name.clone_from(&sticky.note.group_name);
+                        note.readonly = sticky.note.readonly;
+                        note.sort_order = sticky.note.sort_order;
                     }
                 }
                 // rustick-store/src/sqlite.rs SqliteStore::list_groups

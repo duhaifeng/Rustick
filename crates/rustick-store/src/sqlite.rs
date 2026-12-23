@@ -74,7 +74,9 @@ impl SqliteStore {
                 updated_at TEXT NOT NULL,
                 revision INTEGER NOT NULL,
                 deleted_at TEXT,
-                group_name TEXT NOT NULL DEFAULT ''
+                group_name TEXT NOT NULL DEFAULT '',
+                readonly INTEGER NOT NULL DEFAULT 0,
+                sort_order INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS attachments (
@@ -124,16 +126,49 @@ impl SqliteStore {
             .query_map([], |row| row.get::<_, String>(1))
             .map_err(|e| StoreError::Database(e.to_string()))?;
         let mut has_group = false;
+        let mut has_readonly = false;
+        let mut has_sort_order = false;
         for name in names {
-            if name.map_err(|e| StoreError::Database(e.to_string()))? == "group_name" {
-                has_group = true;
-                break;
+            match name.map_err(|e| StoreError::Database(e.to_string()))?.as_str() {
+                "group_name" => has_group = true,
+                "readonly" => has_readonly = true,
+                "sort_order" => has_sort_order = true,
+                _ => {}
             }
         }
         drop(info);
         if !has_group {
             conn.execute(
                 "ALTER TABLE notes ADD COLUMN group_name TEXT NOT NULL DEFAULT ''",
+                [],
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        }
+        if !has_readonly {
+            conn.execute(
+                "ALTER TABLE notes ADD COLUMN readonly INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        }
+        if !has_sort_order {
+            conn.execute(
+                "ALTER TABLE notes ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+            // 旧列表按更新时间倒序，迁移后保持同一分组内的原顺序。
+            conn.execute(
+                "UPDATE notes SET sort_order = (
+                    SELECT COUNT(*) FROM notes AS other
+                    WHERE other.deleted_at IS NULL
+                      AND other.group_name = notes.group_name
+                      AND (
+                        other.updated_at > notes.updated_at
+                        OR (other.updated_at = notes.updated_at AND other.id > notes.id)
+                      )
+                 )
+                 WHERE deleted_at IS NULL",
                 [],
             )
             .map_err(|e| StoreError::Database(e.to_string()))?;
@@ -258,6 +293,61 @@ impl SqliteStore {
             .lock()
             .map_err(|e| StoreError::Database(e.to_string()))?;
         conn.execute("DELETE FROM groups WHERE name = ?1", params![name])
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    /// 新便签或刚换组的便签放到该分组最前面。
+    pub fn prepend_sort_order(&self, group: &str) -> Result<i64, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let min: Option<i64> = conn
+            .query_row(
+                "SELECT MIN(sort_order) FROM notes WHERE deleted_at IS NULL AND group_name = ?1",
+                params![group],
+                |row| row.get(0),
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        Ok(min.map(|value| value - 1).unwrap_or(0))
+    }
+
+    /// 把便签插到同组 `before` 前面；`before` 为空则放到组尾。
+    pub fn reorder_note(&self, id: Uuid, before: Option<Uuid>) -> Result<(), StoreError> {
+        let Some(note) = self.get_note(id)? else {
+            return Err(StoreError::NotFound(id.to_string()));
+        };
+        if note.is_deleted() {
+            return Ok(());
+        }
+        let mut ids: Vec<Uuid> = self
+            .list_notes()?
+            .into_iter()
+            .filter(|item| item.group_name == note.group_name)
+            .map(|item| item.id)
+            .collect();
+        ids.retain(|item| *item != id);
+        let index = before
+            .and_then(|target| ids.iter().position(|item| *item == target))
+            .unwrap_or(ids.len());
+        ids.insert(index, id);
+
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        for (order, note_id) in ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE notes SET sort_order = ?1 WHERE id = ?2",
+                params![order as i64, note_id.to_string()],
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        }
+        tx.commit()
             .map_err(|e| StoreError::Database(e.to_string()))?;
         Ok(())
     }
@@ -442,8 +532,12 @@ fn row_to_note(row: &rusqlite::Row<'_>) -> Result<Note, rusqlite::Error> {
             None => None,
         },
         group_name: row.get::<_, String>(11).unwrap_or_default(),
+        readonly: row.get::<_, i64>(12).unwrap_or(0) != 0,
+        sort_order: row.get::<_, i64>(13).unwrap_or(0),
     })
 }
+
+const NOTE_COLUMNS: &str = "id, title, body, color, opacity, pinned, collapsed, created_at, updated_at, revision, deleted_at, group_name, readonly, sort_order";
 
 fn guess_mime(filename: &str) -> &'static str {
     let lower = filename.to_ascii_lowercase();
@@ -467,10 +561,10 @@ impl NoteStore for SqliteStore {
             .lock()
             .map_err(|e| StoreError::Database(e.to_string()))?;
         let mut stmt = conn
-            .prepare(
-                "SELECT id, title, body, color, opacity, pinned, collapsed, created_at, updated_at, revision, deleted_at, group_name
-                 FROM notes WHERE deleted_at IS NULL ORDER BY updated_at DESC",
-            )
+            .prepare(&format!(
+                "SELECT {NOTE_COLUMNS} FROM notes WHERE deleted_at IS NULL
+                 ORDER BY sort_order ASC, updated_at DESC"
+            ))
             .map_err(|e| StoreError::Database(e.to_string()))?;
         let rows = stmt
             .query_map([], row_to_note)
@@ -488,8 +582,7 @@ impl NoteStore for SqliteStore {
             .lock()
             .map_err(|e| StoreError::Database(e.to_string()))?;
         conn.query_row(
-            "SELECT id, title, body, color, opacity, pinned, collapsed, created_at, updated_at, revision, deleted_at, group_name
-             FROM notes WHERE id = ?1",
+            &format!("SELECT {NOTE_COLUMNS} FROM notes WHERE id = ?1"),
             params![id.to_string()],
             row_to_note,
         )
@@ -510,8 +603,8 @@ impl NoteStore for SqliteStore {
             .map_err(|e| StoreError::Database(e.to_string()))?;
         }
         conn.execute(
-            "INSERT INTO notes (id, title, body, color, opacity, pinned, collapsed, created_at, updated_at, revision, deleted_at, group_name)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+            "INSERT INTO notes (id, title, body, color, opacity, pinned, collapsed, created_at, updated_at, revision, deleted_at, group_name, readonly, sort_order)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
              ON CONFLICT(id) DO UPDATE SET
                title=excluded.title,
                body=excluded.body,
@@ -522,7 +615,9 @@ impl NoteStore for SqliteStore {
                updated_at=excluded.updated_at,
                revision=excluded.revision,
                deleted_at=excluded.deleted_at,
-               group_name=excluded.group_name",
+               group_name=excluded.group_name,
+               readonly=excluded.readonly,
+               sort_order=excluded.sort_order",
             params![
                 note.id.to_string(),
                 note.title,
@@ -536,6 +631,8 @@ impl NoteStore for SqliteStore {
                 note.revision as i64,
                 note.deleted_at.map(|d| d.to_rfc3339()),
                 note.group_name,
+                note.readonly as i64,
+                note.sort_order,
             ],
         )
         .map_err(|e| StoreError::Database(e.to_string()))?;
@@ -943,5 +1040,47 @@ mod tests {
         let open = store.list_open_windows().unwrap();
         assert_eq!(open.len(), 1);
         assert!((open[0].pos_x - 42.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn readonly_and_sort_order_roundtrip() {
+        let (_dir, store) = temp_store();
+        let mut first = Note::new("first");
+        first.readonly = true;
+        first.sort_order = 1;
+        let mut second = Note::new("second");
+        second.sort_order = 0;
+        store.upsert_note(&first).unwrap();
+        store.upsert_note(&second).unwrap();
+
+        let loaded = store.get_note(first.id).unwrap().unwrap();
+        assert!(loaded.readonly);
+        assert_eq!(loaded.sort_order, 1);
+
+        let list = store.list_notes().unwrap();
+        assert_eq!(list[0].id, second.id);
+        assert_eq!(list[1].id, first.id);
+    }
+
+    #[test]
+    fn reorder_note_within_group() {
+        let (_dir, store) = temp_store();
+        let mut a = Note::new("a");
+        a.sort_order = 0;
+        let mut b = Note::new("b");
+        b.sort_order = 1;
+        let mut c = Note::new("c");
+        c.sort_order = 2;
+        store.upsert_note(&a).unwrap();
+        store.upsert_note(&b).unwrap();
+        store.upsert_note(&c).unwrap();
+
+        store.reorder_note(c.id, Some(a.id)).unwrap();
+        let ids: Vec<_> = store.list_notes().unwrap().into_iter().map(|n| n.id).collect();
+        assert_eq!(ids, vec![c.id, a.id, b.id]);
+
+        store.reorder_note(c.id, None).unwrap();
+        let ids: Vec<_> = store.list_notes().unwrap().into_iter().map(|n| n.id).collect();
+        assert_eq!(ids, vec![a.id, b.id, c.id]);
     }
 }

@@ -169,3 +169,23 @@ fn smoke_autosave_revision_monotonic() {
     let r3 = store.get_note(note.id).unwrap().unwrap().revision;
     assert!(r3 > r2);
 }
+
+#[test]
+fn smoke_readonly_and_group_order() {
+    let (_dir, store) = open_tmp();
+    let mut first = Note::new("先");
+    first.sort_order = 0;
+    first.readonly = true;
+    let mut second = Note::new("后");
+    second.sort_order = 1;
+    store.upsert_note(&first).unwrap();
+    store.upsert_note(&second).unwrap();
+
+    let loaded = store.get_note(first.id).unwrap().unwrap();
+    assert!(loaded.readonly);
+
+    store.reorder_note(second.id, Some(first.id)).unwrap();
+    let list = store.list_notes().unwrap();
+    assert_eq!(list[0].id, second.id);
+    assert_eq!(list[1].id, first.id);
+}

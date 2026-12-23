@@ -56,6 +56,8 @@ pub struct ManagerState {
     collapsed: HashSet<String>,
     dragging: Option<Uuid>,
     drop_targets: Vec<(Rect, DropTarget)>,
+    /// 当前帧里每条便签行的位置，用来做同组排序落点。
+    note_rows: Vec<(Rect, Uuid, String)>,
     new_group_for: Option<Uuid>,
     new_group_name: String,
     textures: HashMap<Uuid, egui::TextureHandle>,
@@ -86,6 +88,7 @@ impl ManagerState {
             collapsed: HashSet::new(),
             dragging: None,
             drop_targets: Vec::new(),
+            note_rows: Vec::new(),
             new_group_for: None,
             new_group_name: String::new(),
             textures: HashMap::new(),
@@ -156,6 +159,7 @@ pub fn show_manager(
 ) {
     let ctx = ui.ctx().clone();
     state.drop_targets.clear();
+    state.note_rows.clear();
 
     // 仅作用于管理器界面的样式：更大的间距与圆角。
     {
@@ -289,7 +293,7 @@ pub fn show_manager(
                     }
                     let mut any = false;
                     for name in std::iter::once(String::new()).chain(names.iter().cloned()) {
-                        let matched: Vec<&Note> = notes
+                        let mut matched: Vec<&Note> = notes
                             .iter()
                             .filter(|n| n.group_name == name)
                             .filter(|n| {
@@ -299,6 +303,7 @@ pub fn show_manager(
                                         .contains(&q)
                             })
                             .collect();
+                        matched.sort_by_key(|n| n.sort_order);
                         if matched.is_empty() && !q.is_empty() {
                             continue;
                         }
@@ -390,25 +395,71 @@ pub fn show_manager(
                     });
                 });
         }
+        let row_hit = pos.and_then(|p| {
+            state
+                .note_rows
+                .iter()
+                .rev()
+                .find(|(rect, _, _)| rect.contains(p) && viewport.contains(p))
+        });
+        let same_group_reorder = note.is_some_and(|note| {
+            state.search.is_empty()
+                && row_hit.is_some_and(|(_, target_id, group)| {
+                    *group == note.group_name && *target_id != note.id
+                })
+        });
         if let Some((rect, target)) = hit {
-            let clip = if matches!(target, DropTarget::NewGroup) {
-                ui.clip_rect()
-            } else {
-                viewport
-            };
-            let painter = ui.painter().with_clip_rect(clip);
-            painter.rect_filled(*rect, 10.0, ACCENT.gamma_multiply(0.18));
-            painter.rect_stroke(
-                *rect,
-                10.0,
-                Stroke::new(1.5_f32, palette().accent_deep),
-                StrokeKind::Inside,
-            );
+            if !same_group_reorder {
+                let clip = if matches!(target, DropTarget::NewGroup) {
+                    ui.clip_rect()
+                } else {
+                    viewport
+                };
+                let painter = ui.painter().with_clip_rect(clip);
+                painter.rect_filled(*rect, 10.0, ACCENT.gamma_multiply(0.18));
+                painter.rect_stroke(
+                    *rect,
+                    10.0,
+                    Stroke::new(1.5_f32, palette().accent_deep),
+                    StrokeKind::Inside,
+                );
+            }
+        }
+        if let (Some(pos), Some(note), Some((rect, target_id, group))) = (pos, note, row_hit) {
+            if state.search.is_empty() && note.group_name == *group && *target_id != note.id {
+                let y = if pos.y < rect.center().y {
+                    rect.top()
+                } else {
+                    rect.bottom()
+                };
+                let painter = ui.painter().with_clip_rect(viewport);
+                painter.hline(
+                    rect.left() + 8.0..=rect.right() - 8.0,
+                    y,
+                    Stroke::new(2.0_f32, palette().accent_deep),
+                );
+            }
         }
         if !ctx.input(|i| i.pointer.any_down()) {
             match (hit.map(|(_, t)| t), note) {
                 (Some(DropTarget::Group(name)), Some(note)) if note.group_name != *name => {
                     actions.push(AppAction::SetGroup(id, name.clone()));
+                }
+                (Some(DropTarget::Group(_)), Some(note))
+                    if state.search.is_empty()
+                        && row_hit.is_some_and(|(_, target_id, group)| {
+                            *group == note.group_name && *target_id != note.id
+                        }) =>
+                {
+                    if let (Some(pos), Some((rect, target_id, _))) = (pos, row_hit) {
+                        let before = if pos.y < rect.center().y {
+                            Some(*target_id)
+                        } else {
+                            next_note_id(&state.note_rows, &note.group_name, *target_id)
+                                .filter(|next| *next != note.id)
+                        };
+                        actions.push(AppAction::ReorderNote(id, before));
+                    }
                 }
                 (Some(DropTarget::NewGroup), Some(_)) => {
                     state.new_group_for = Some(id);
@@ -537,6 +588,22 @@ fn note_title(note: &Note) -> String {
     } else {
         note.title.clone()
     }
+}
+
+fn next_note_id(rows: &[(Rect, Uuid, String)], group: &str, current: Uuid) -> Option<Uuid> {
+    let mut seen = false;
+    for (_, id, name) in rows {
+        if name != group {
+            continue;
+        }
+        if seen {
+            return Some(*id);
+        }
+        if *id == current {
+            seen = true;
+        }
+    }
+    None
 }
 
 fn show_group(
@@ -731,6 +798,9 @@ fn note_card(
         Vec2::new(ui.available_width(), 54.0),
         Sense::click_and_drag(),
     );
+    state
+        .note_rows
+        .push((rect, note.id, note.group_name.clone()));
     let mut painter = ui.painter().clone();
     if state.dragging == Some(note.id) {
         painter.set_opacity(0.4);
@@ -764,7 +834,7 @@ fn note_card(
 
     let on_row = ui.rect_contains_pointer(rect) && state.dragging.is_none();
     let text_right = if on_row {
-        row.right() - 66.0
+        row.right() - 36.0
     } else {
         row.right() - 8.0
     };
@@ -773,11 +843,13 @@ fn note_card(
         Pos2::new(text_right, row.bottom()),
     );
     let clipped = painter.with_clip_rect(text_area);
-    let title = if note.pinned {
-        format!("📌 {}", note_title(note))
-    } else {
-        note_title(note)
-    };
+    let mut title = note_title(note);
+    if note.pinned {
+        title = format!("📌 {title}");
+    }
+    if note.readonly {
+        title = format!("🔒 {title}");
+    }
     clipped.text(
         text_area.left_top() + Vec2::new(0.0, 9.0),
         Align2::LEFT_TOP,
@@ -812,7 +884,7 @@ fn note_card(
     let mut action_hovered = false;
     if on_row {
         let pop_rect = Rect::from_center_size(
-            Pos2::new(row.right() - 48.0, row.center().y),
+            Pos2::new(row.right() - 18.0, row.center().y),
             Vec2::splat(26.0),
         );
         let pop = ui
@@ -829,84 +901,70 @@ fn note_card(
                 .rect_filled(pop_rect, 6.0, ACCENT.gamma_multiply(0.18));
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
+        // 用不透明色，线条重叠处才不会变深。
         let pop_color = if pop_hovered {
             palette().accent_deep
         } else {
-            title_color.gamma_multiply(0.75)
+            title_color.lerp_to_gamma(if selected { paper } else { palette().hover }, 0.3)
         };
-        // 「在新窗口打开」图标：缺角圆角方框 + 右上角斜箭头，按 24 格坐标缩放绘制。
-        let pop_stroke = Stroke::new(1.5_f32, pop_color);
-        let scale = 14.0 / 24.0;
-        let at = |x: f32, y: f32| pop_rect.center() + (Vec2::new(x, y) - Vec2::splat(12.0)) * scale;
+        // 「在新窗口打开」图标，占 12×12：原点对齐像素，直线才清晰；圆角按圆弧取点。
+        let pop_stroke = Stroke::new(1.3_f32, pop_color);
         let painter = ui.painter();
+        let origin = Pos2::new(
+            painter.round_to_pixel_center(pop_rect.center().x - 6.0),
+            painter.round_to_pixel_center(pop_rect.center().y - 6.0),
+        );
+        let at = |x: f32, y: f32| origin + Vec2::new(x, y);
+        let mut frame = vec![at(10.0, 7.0)];
+        for (corner, (x, y)) in [(7.5, 9.5), (2.5, 9.5), (2.5, 4.5)].into_iter().enumerate() {
+            frame.extend((0..=8).map(|step| {
+                let angle = (corner as f32 + step as f32 / 8.0) * std::f32::consts::FRAC_PI_2;
+                at(x, y) + Vec2::angled(angle) * 2.5
+            }));
+        }
+        frame.push(at(5.0, 2.0));
+        painter.add(Shape::line(frame, pop_stroke));
         painter.add(Shape::line(
-            [
-                (18.0, 13.0),
-                (18.0, 19.0),
-                (17.4, 20.4),
-                (16.0, 21.0),
-                (5.0, 21.0),
-                (3.6, 20.4),
-                (3.0, 19.0),
-                (3.0, 8.0),
-                (3.6, 6.6),
-                (5.0, 6.0),
-                (11.0, 6.0),
-            ]
-            .map(|(x, y)| at(x, y))
-            .to_vec(),
+            vec![at(7.5, 0.0), at(12.0, 0.0), at(12.0, 4.5)],
             pop_stroke,
         ));
-        painter.add(Shape::line(
-            [(15.0, 3.0), (21.0, 3.0), (21.0, 9.0)]
-                .map(|(x, y)| at(x, y))
-                .to_vec(),
-            pop_stroke,
-        ));
-        painter.line_segment([at(10.0, 14.0), at(21.0, 3.0)], pop_stroke);
+        painter.line_segment([at(5.5, 6.5), at(12.0, 0.0)], pop_stroke);
+        // 线端补成圆头。
+        for (x, y) in [(10.0, 7.0), (5.0, 2.0), (7.5, 0.0), (12.0, 4.5), (5.5, 6.5)] {
+            painter.circle_filled(at(x, y), 0.65, pop_color);
+        }
         if pop.clicked() {
             actions.push(AppAction::OpenSticky(note.id));
         }
-
-        let btn_rect = Rect::from_center_size(
-            Pos2::new(row.right() - 18.0, row.center().y),
-            Vec2::splat(26.0),
-        );
-        let del = ui
-            .interact(
-                btn_rect,
-                egui::Id::new(("note-delete", note.id)),
-                Sense::click(),
-            )
-            .on_hover_text(tr("删除便签", "Delete note"));
-        let delete_hovered = del.hovered();
-        action_hovered |= delete_hovered;
-        if delete_hovered {
-            ui.painter()
-                .rect_filled(btn_rect, 6.0, palette().danger.gamma_multiply(0.18));
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        ui.painter().text(
-            btn_rect.center(),
-            Align2::CENTER_CENTER,
-            "🗑",
-            egui::FontId::proportional(14.0),
-            if delete_hovered {
-                palette().danger
-            } else {
-                title_color.gamma_multiply(0.75)
-            },
-        );
-        if del.clicked() {
-            actions.push(AppAction::DeleteNote(note.id));
-        }
     }
+
+    resp.context_menu(|ui| {
+        // 菜单默认按上次宽度折行，文案变长时会断成两行。
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        state.selected = Some(note.id);
+        let readonly_label = if note.readonly {
+            tr("取消只读", "Allow editing")
+        } else {
+            tr("只读", "Read only")
+        };
+        if ui.button(readonly_label).clicked() {
+            actions.push(AppAction::SetReadonly(note.id, !note.readonly));
+            ui.close_menu();
+        }
+        if ui
+            .button(RichText::new(tr("删除便签", "Delete note")).color(palette().danger))
+            .clicked()
+        {
+            actions.push(AppAction::DeleteNote(note.id));
+            ui.close_menu();
+        }
+    });
 
     if resp.hovered() && state.dragging.is_none() && !action_hovered {
         ui.ctx().set_cursor_icon(CursorIcon::Grab);
     }
     if !action_hovered {
-        if resp.clicked() || resp.drag_started() {
+        if resp.clicked() || resp.secondary_clicked() || resp.drag_started() {
             state.selected = Some(note.id);
         }
         if resp.drag_started() {
@@ -958,6 +1016,7 @@ fn show_preview(
             .margin(Margin::symmetric(0, 2))
             .text_color(ink)
             .frame(false)
+            .interactive(!note.readonly)
             .desired_width(ui.available_width()),
     );
     if title.gained_focus() {
@@ -968,7 +1027,7 @@ fn show_preview(
     if title_esc {
         state.edit_title.clone_from(&state.title_origin);
         title.surrender_focus();
-    } else if (title.lost_focus() || title_enter) && state.edit_title != note.title {
+    } else if !note.readonly && (title.lost_focus() || title_enter) && state.edit_title != note.title {
         actions.push(AppAction::SetNoteText(
             note.id,
             state.edit_title.clone(),
@@ -979,16 +1038,25 @@ fn show_preview(
         title.surrender_focus();
     }
     focused |= title.has_focus() && !title_esc;
-    ui.label(
-        RichText::new(
-            note.updated_at
-                .with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M")
-                .to_string(),
-        )
-        .size(12.0)
-        .color(weak),
-    );
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(
+                note.updated_at
+                    .with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string(),
+            )
+            .size(12.0)
+            .color(weak),
+        );
+        if note.readonly {
+            ui.label(
+                RichText::new(tr("只读", "Read only"))
+                    .size(12.0)
+                    .color(weak),
+            );
+        }
+    });
     ui.add_space(8.0);
 
     let ctx = ui.ctx().clone();
@@ -1046,6 +1114,7 @@ fn show_preview(
                             .font(theme::note_text())
                             .desired_width(f32::INFINITY)
                             .desired_rows(rows)
+                            .interactive(!note.readonly)
                             .margin(Margin::symmetric(0, 4));
                         if only_text {
                             edit = edit
@@ -1067,7 +1136,8 @@ fn show_preview(
                                 .and_then(|edit_state| edit_state.cursor.char_range())
                                 .map(|range| range.primary.index)
                                 .unwrap_or(text.chars().count());
-                            if index > 0
+                            if !note.readonly
+                                && index > 0
                                 && local == 0
                                 && ui.input(|input| input.key_pressed(egui::Key::Backspace))
                             {
@@ -1123,13 +1193,15 @@ fn show_preview(
                             } else {
                                 ui.label(RichText::new(tr("正在载入图片", "Loading image")).color(ink).size(13.0));
                             }
-                            if ui
-                                .add_sized(
-                                    Vec2::splat(28.0),
-                                    egui::Button::new(RichText::new("×").size(18.0).color(ink)).frame(false),
-                                )
-                                .on_hover_text(tr("删除图片", "Remove image"))
-                                .clicked()
+                            if !note.readonly
+                                && ui
+                                    .add_sized(
+                                        Vec2::splat(28.0),
+                                        egui::Button::new(RichText::new("×").size(18.0).color(ink))
+                                            .frame(false),
+                                    )
+                                    .on_hover_text(tr("删除图片", "Remove image"))
+                                    .clicked()
                             {
                                 delete_id = Some(id);
                             }
@@ -1139,6 +1211,10 @@ fn show_preview(
             }
         });
 
+    if note.readonly {
+        delete_id = None;
+        changed = false;
+    }
     if let Some(id) = delete_id {
         let _ = store.remove_attachment(id);
         state.textures.remove(&id);
