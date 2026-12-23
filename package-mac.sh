@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 在 macOS 上把 Rustick 打成 .app，并压缩成 zip。
-# 图标使用 packaging/icon.png。
+# 图标使用 packaging/icon@2x.png。
 # 用法：./package-mac.sh
 # 产物：dist/Rustick.app
 #       dist/Rustick_<版本>_macos_<架构>.zip
@@ -34,7 +34,7 @@ if [ -z "$version" ]; then
 fi
 
 arch=$(uname -m)
-icon="$root/packaging/icon.png"
+icon="$root/packaging/icon@2x.png"
 if [ ! -f "$icon" ]; then
   printf '找不到图标：%s\n' "$icon" >&2
   exit 1

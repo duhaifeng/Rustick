@@ -54,7 +54,7 @@ GUI 冒烟（无需鼠标注入）：
 ./package-mac.sh  # macOS，生成本机架构的 app 和 zip
 ```
 
-产物在 `dist/`。Debian 包名与命令均为 `rustick`。macOS 脚本仅使用本机临时签名，不包含公证。图标在 `packaging/icon.png`。
+产物在 `dist/`。Debian 包名与命令均为 `rustick`。macOS 脚本仅使用本机临时签名，不包含公证。图标源文件是 `packaging/icon.svg`（应用）和 `packaging/tray.svg`（macOS 菜单栏），修改后需重新导出同目录的 PNG：`icon.png` 512、`icon@2x.png` 1024、`tray.png` 72 像素。
 
 ## 仓库结构
 

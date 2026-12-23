@@ -44,10 +44,10 @@ pub struct RustickApp {
 
 impl RustickApp {
     pub fn new(cc: &eframe::CreationContext<'_>, store: SqliteStore) -> Self {
-        configure_cjk_fonts(&cc.egui_ctx);
-
         let settings = store.get_settings().unwrap_or_default();
-        let tray = TrayHandle::try_create().map(|(h, _)| h);
+        // rustick-app/src/theme.rs apply
+        crate::theme::apply(&cc.egui_ctx, &settings);
+        let tray = TrayHandle::try_create(&cc.egui_ctx).map(|(h, _)| h);
         if tray.is_none() {
             eprintln!("Rustick: system tray unavailable; use manager window controls.");
         }
@@ -426,6 +426,8 @@ impl RustickApp {
                 TrayCommand::HideAll => AppAction::HideAll,
                 TrayCommand::OpenManager => AppAction::OpenManager,
                 TrayCommand::OpenSettings => AppAction::OpenSettings,
+                TrayCommand::ImportNotes => AppAction::ImportNotes,
+                TrayCommand::ExportNotes => AppAction::ExportNotes,
                 TrayCommand::Quit => AppAction::Quit,
             })
             .collect();
@@ -438,6 +440,8 @@ impl eframe::App for RustickApp {
         if self.first_frame {
             self.first_frame = false;
             self.restore_open_stickies();
+            // 界面固定浅色，窗口按钮也要用浅色外观，否则深色系统下失焦时看不见。
+            ctx.send_viewport_cmd(ViewportCommand::SetTheme(egui::SystemTheme::Light));
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             if self.manager.visible {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
@@ -578,34 +582,5 @@ impl eframe::App for RustickApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         // 便签圆角外侧依赖透明清屏；默认深灰在不透明窗口上会显示成黑框。
         [0.0, 0.0, 0.0, 0.0]
-    }
-}
-
-fn configure_cjk_fonts(ctx: &egui::Context) {
-    let candidates = [
-        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    ];
-    let mut fonts = egui::FontDefinitions::default();
-    for path in candidates {
-        let Ok(bytes) = std::fs::read(path) else {
-            continue;
-        };
-        fonts.font_data.insert(
-            "rustick_cjk".to_owned(),
-            egui::FontData::from_owned(bytes).into(),
-        );
-        fonts
-            .families
-            .entry(egui::FontFamily::Proportional)
-            .or_default()
-            .insert(0, "rustick_cjk".to_owned());
-        fonts
-            .families
-            .entry(egui::FontFamily::Monospace)
-            .or_default()
-            .push("rustick_cjk".to_owned());
-        ctx.set_fonts(fonts);
-        return;
     }
 }

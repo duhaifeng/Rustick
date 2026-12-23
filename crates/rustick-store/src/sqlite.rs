@@ -103,7 +103,9 @@ impl SqliteStore {
                 device_id TEXT NOT NULL,
                 server_url TEXT NOT NULL,
                 username TEXT NOT NULL,
-                password TEXT NOT NULL
+                password TEXT NOT NULL,
+                font_family TEXT NOT NULL DEFAULT '',
+                font_size REAL NOT NULL DEFAULT 15
             );
 
             CREATE TABLE IF NOT EXISTS groups (
@@ -129,6 +131,36 @@ impl SqliteStore {
         if !has_group {
             conn.execute(
                 "ALTER TABLE notes ADD COLUMN group_name TEXT NOT NULL DEFAULT ''",
+                [],
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        }
+        let mut settings_info = conn
+            .prepare("PRAGMA table_info(settings)")
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let setting_cols = settings_info
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let mut has_font_family = false;
+        let mut has_font_size = false;
+        for col in setting_cols {
+            match col.map_err(|e| StoreError::Database(e.to_string()))?.as_str() {
+                "font_family" => has_font_family = true,
+                "font_size" => has_font_size = true,
+                _ => {}
+            }
+        }
+        drop(settings_info);
+        if !has_font_family {
+            conn.execute(
+                "ALTER TABLE settings ADD COLUMN font_family TEXT NOT NULL DEFAULT ''",
+                [],
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        }
+        if !has_font_size {
+            conn.execute(
+                "ALTER TABLE settings ADD COLUMN font_size REAL NOT NULL DEFAULT 15",
                 [],
             )
             .map_err(|e| StoreError::Database(e.to_string()))?;
@@ -726,10 +758,10 @@ impl NoteStore for SqliteStore {
             .lock()
             .map_err(|e| StoreError::Database(e.to_string()))?;
         conn.query_row(
-            "SELECT device_id, server_url, username, password FROM settings WHERE id = 1",
+            "SELECT device_id, server_url, username, password, font_family, font_size FROM settings WHERE id = 1",
             [],
             |row| {
-                Ok(AppSettings {
+                let mut settings = AppSettings {
                     device_id: Uuid::parse_str(&row.get::<_, String>(0)?).map_err(|e| {
                         rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
@@ -739,24 +771,32 @@ impl NoteStore for SqliteStore {
                     server_url: row.get(1)?,
                     username: row.get(2)?,
                     password: row.get(3)?,
-                })
+                    font_family: row.get(4)?,
+                    font_size: row.get(5)?,
+                };
+                settings.clamp_font_size();
+                Ok(settings)
             },
         )
         .map_err(|e| StoreError::Database(e.to_string()))
     }
 
     fn save_settings(&self, settings: &AppSettings) -> Result<(), StoreError> {
+        let mut settings = settings.clone();
+        settings.clamp_font_size();
         let conn = self
             .conn
             .lock()
             .map_err(|e| StoreError::Database(e.to_string()))?;
         conn.execute(
-            "UPDATE settings SET device_id=?1, server_url=?2, username=?3, password=?4 WHERE id=1",
+            "UPDATE settings SET device_id=?1, server_url=?2, username=?3, password=?4, font_family=?5, font_size=?6 WHERE id=1",
             params![
                 settings.device_id.to_string(),
                 settings.server_url,
                 settings.username,
                 settings.password,
+                settings.font_family,
+                settings.font_size,
             ],
         )
         .map_err(|e| StoreError::Database(e.to_string()))?;

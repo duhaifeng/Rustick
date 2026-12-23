@@ -157,6 +157,10 @@ impl WindowState {
     }
 }
 
+pub const DEFAULT_FONT_SIZE: f32 = 15.0;
+pub const MIN_FONT_SIZE: f32 = 12.0;
+pub const MAX_FONT_SIZE: f32 = 20.0;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub device_id: Uuid,
@@ -164,6 +168,9 @@ pub struct AppSettings {
     pub username: String,
     /// Phase 1: stored as plain local placeholder; Phase 2 should use OS keyring.
     pub password: String,
+    /// Empty means the platform default UI font.
+    pub font_family: String,
+    pub font_size: f32,
 }
 
 impl Default for AppSettings {
@@ -173,7 +180,18 @@ impl Default for AppSettings {
             server_url: String::new(),
             username: String::new(),
             password: String::new(),
+            font_family: String::new(),
+            font_size: DEFAULT_FONT_SIZE,
         }
+    }
+}
+
+impl AppSettings {
+    pub fn clamp_font_size(&mut self) {
+        if !self.font_size.is_finite() {
+            self.font_size = DEFAULT_FONT_SIZE;
+        }
+        self.font_size = self.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
     }
 }
 

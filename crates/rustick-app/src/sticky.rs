@@ -81,11 +81,11 @@ impl StickyUiState {
 
 pub fn paper_rgb(color: NoteColor) -> (u8, u8, u8) {
     match color {
-        NoteColor::Yellow => (255, 241, 118),
-        NoteColor::Blue => (129, 212, 250),
-        NoteColor::Pink => (244, 143, 177),
-        NoteColor::Green => (174, 213, 129),
-        NoteColor::Gray => (224, 224, 224),
+        NoteColor::Yellow => (253, 236, 170),
+        NoteColor::Blue => (200, 224, 243),
+        NoteColor::Pink => (247, 209, 214),
+        NoteColor::Green => (209, 229, 190),
+        NoteColor::Gray => (232, 229, 222),
         NoteColor::Custom(r, g, b) => (r, g, b),
     }
 }
@@ -114,12 +114,8 @@ pub fn ink_on(color: NoteColor) -> Color32 {
 
 fn bar_tint(color: NoteColor) -> Color32 {
     let (r, g, b) = paper_rgb(color);
-    Color32::from_rgba_unmultiplied(
-        r.saturating_sub(28),
-        g.saturating_sub(28),
-        b.saturating_sub(28),
-        255,
-    )
+    // 按比例压暗，浅色纸张也能保持原来的色相。
+    Color32::from_rgb(r, g, b).lerp_to_gamma(ink_on(color), 0.07)
 }
 
 /// 部分输入法（如 fcitx5 的 windinput/qingjian）只发 Commit，不发 Enabled/Preedit。
@@ -403,12 +399,12 @@ fn tool_button(ui: &mut Ui, icon: ToolIcon, ink: Color32, tip: &str) -> egui::Re
         ui.painter().rect_filled(
             rect.shrink(1.0),
             CornerRadius::same(8),
-            Color32::from_black_alpha(32),
+            Color32::from_black_alpha(18),
         );
     }
     let center = rect.center();
     let painter = ui.painter();
-    let stroke = Stroke::new(1.7_f32, ink);
+    let stroke = Stroke::new(1.4_f32, ink);
     match icon {
         ToolIcon::Close => {
             let d = 5.0;
@@ -449,7 +445,7 @@ fn tool_button(ui: &mut Ui, icon: ToolIcon, ink: Color32, tip: &str) -> egui::Re
         }
         ToolIcon::More => {
             for dx in [-5.5, 0.0, 5.5] {
-                painter.circle_filled(center + Vec2::new(dx, 0.0), 1.7, ink);
+                painter.circle_filled(center + Vec2::new(dx, 0.0), 1.4, ink);
             }
         }
     }
@@ -470,7 +466,7 @@ fn show_title(ui: &mut Ui, state: &mut StickyUiState, ink: Color32) {
             rect.center(),
             Align2::CENTER_CENTER,
             text,
-            FontId::proportional(14.5),
+            crate::theme::bold(13.5),
             color,
         );
         return;
@@ -490,7 +486,7 @@ fn show_title(ui: &mut Ui, state: &mut StickyUiState, ink: Color32) {
             egui::TextEdit::singleline(&mut state.note.title)
                 .desired_width(width)
                 .frame(false)
-                .font(FontId::proportional(14.5))
+                .font(crate::theme::bold(13.5))
                 .horizontal_align(egui::Align::Center)
                 .text_color(ink)
                 .hint_text("标题"),
@@ -1061,7 +1057,7 @@ fn color_label(color: NoteColor) -> &'static str {
 fn shared_icon() -> Arc<egui::IconData> {
     static ICON: OnceLock<Arc<egui::IconData>> = OnceLock::new();
     ICON.get_or_init(|| {
-        let (rgba, width, height) = crate::tray::sticky_icon_rgba();
+        let (rgba, width, height) = crate::tray::app_icon_rgba();
         Arc::new(egui::IconData {
             rgba,
             width,
@@ -1381,10 +1377,10 @@ fn show_note_body(
                             .id(edit_id)
                             .frame(false)
                             .text_color(ink)
-                            .font(FontId::proportional(15.5))
+                            .font(crate::theme::note_text())
                             .desired_width(f32::INFINITY)
                             .desired_rows(rows)
-                            .margin(Margin::symmetric(12, 4));
+                            .margin(Margin::symmetric(16, 8));
                         if only_text {
                             edit = edit.min_size(Vec2::new(ui.available_width(), body_h));
                         }
@@ -1439,7 +1435,7 @@ fn show_note_body(
                         }
 
                         ui.horizontal(|ui| {
-                            ui.add_space(12.0);
+                            ui.add_space(16.0);
                             if let Some(tex) = state.textures.get(&id).cloned() {
                                 let image = ui
                                     .add(
@@ -1467,7 +1463,7 @@ fn show_note_body(
                             if ui
                                 .add_sized(
                                     Vec2::splat(28.0),
-                                    egui::Button::new(RichText::new("✕").color(ink)).frame(false),
+                                    egui::Button::new(RichText::new("×").size(18.0).color(ink)).frame(false),
                                 )
                                 .on_hover_text("删除图片")
                                 .clicked()

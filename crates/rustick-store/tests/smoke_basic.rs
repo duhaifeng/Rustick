@@ -110,6 +110,8 @@ fn smoke_settings_placeholder_roundtrip() {
     s.server_url = "https://sync.example.com".into();
     s.username = "alice".into();
     s.password = "secret".into();
+    s.font_family = "songti-sc".into();
+    s.font_size = 17.0;
     store.save_settings(&s).unwrap();
 
     let loaded = store.get_settings().unwrap();
@@ -117,6 +119,8 @@ fn smoke_settings_placeholder_roundtrip() {
     assert_eq!(loaded.username, "alice");
     assert_eq!(loaded.password, "secret");
     assert_eq!(loaded.device_id, s.device_id);
+    assert_eq!(loaded.font_family, "songti-sc");
+    assert!((loaded.font_size - 17.0).abs() < f32::EPSILON);
 
     // Keep AppSettings constructible for manager UI
     let _ = AppSettings::default();

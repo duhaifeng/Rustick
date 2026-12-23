@@ -1,6 +1,7 @@
 mod app;
 mod manager;
 mod sticky;
+mod theme;
 mod tray;
 
 use app::RustickApp;
@@ -25,7 +26,7 @@ fn main() -> eframe::Result {
 
     // Root viewport must stay mapped on Wayland/X11; hiding it can exit the event loop.
     // Desktop-first UX minimizes the manager when the tray is available (see app update).
-    let (rgba, width, height) = tray::sticky_icon_rgba();
+    let (rgba, width, height) = tray::app_icon_rgba();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Rustick")
@@ -39,7 +40,11 @@ fn main() -> eframe::Result {
             })
             .with_visible(true)
             // 子窗口的透明通道取决于首个 GL 配置；根窗口不透明时便签圆角外会变成黑边。
-            .with_transparent(true),
+            .with_transparent(true)
+            // macOS：内容铺满到标题栏下面，否则透明窗口的标题栏会直接透出桌面。
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false),
         // Wayland: eglSwapBuffers with vsync blocks the whole UI thread waiting for a
         // frame callback on minimized/occluded surfaces (root manager is minimized in
         // tray mode), freezing every sticky window. Stack trace confirmed this.
