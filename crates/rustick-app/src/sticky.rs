@@ -1918,6 +1918,158 @@ mod tests {
     }
 
     #[test]
+    fn sticky_text_area_uses_the_text_cursor() {
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 240.0));
+        let mut source = "买菜".to_string();
+        let edit_id = egui::Id::new("sticky-cursor-test");
+        let note_id = Uuid::nil();
+        let hover = egui::pos2(160.0, 120.0);
+        let mut icon = egui::CursorIcon::Default;
+        for _ in 0..3 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![egui::Event::PointerMoved(hover)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        crate::format_bar::show_markdown_editor(
+                            ui,
+                            edit_id,
+                            0,
+                            &mut source,
+                            egui::Color32::BLACK,
+                            8,
+                            Some(egui::vec2(ui.available_width(), 160.0)),
+                            None,
+                            true,
+                            egui::Margin::symmetric(16, 8),
+                        );
+                        // sticky 在正文之后登记缩放热区，这里按同样顺序检查光标。
+                        super::show_resize_handles(ui, ctx, note_id, false, egui::Color32::BLACK);
+                        icon = ui.ctx().output(|o| o.cursor_icon);
+                    });
+                },
+            );
+        }
+        assert_eq!(icon, egui::CursorIcon::Text);
+
+        let sticky_view = egui::ViewportId::from_hash_of("sticky-cursor-viewport");
+        let mut viewport_icon = egui::CursorIcon::Default;
+        for _ in 0..3 {
+            let mut viewports = egui::ViewportIdMap::default();
+            viewports.insert(
+                sticky_view,
+                egui::ViewportInfo {
+                    parent: Some(egui::ViewportId::ROOT),
+                    ..Default::default()
+                },
+            );
+            let _ = ctx.run(
+                egui::RawInput {
+                    viewport_id: sticky_view,
+                    viewports,
+                    screen_rect: Some(screen),
+                    events: vec![egui::Event::PointerMoved(hover)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        source = "买菜".to_string();
+                        crate::format_bar::show_markdown_editor(
+                            ui,
+                            edit_id,
+                            0,
+                            &mut source,
+                            egui::Color32::BLACK,
+                            8,
+                            Some(egui::vec2(ui.available_width(), 160.0)),
+                            None,
+                            true,
+                            egui::Margin::symmetric(16, 8),
+                        );
+                        super::show_resize_handles(ui, ctx, note_id, false, egui::Color32::BLACK);
+                        viewport_icon = ui.ctx().output(|o| o.cursor_icon);
+                    });
+                },
+            );
+        }
+        assert_eq!(viewport_icon, egui::CursorIcon::Text);
+
+        let mut layout_icon = egui::CursorIcon::Default;
+        let text_hover = egui::pos2(160.0, 140.0);
+        for _ in 0..4 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![egui::Event::PointerMoved(text_hover)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.allocate_exact_size(egui::vec2(ui.available_width(), 42.0), egui::Sense::click());
+                        source = "买菜".to_string();
+                        egui::ScrollArea::vertical()
+                            .id_salt("sticky-cursor-body")
+                            .auto_shrink([false, false])
+                            .max_height(ui.available_height().max(72.0))
+                            .show(ui, |ui| {
+                                crate::format_bar::show_markdown_editor(
+                                    ui,
+                                    edit_id,
+                                    0,
+                                    &mut source,
+                                    egui::Color32::BLACK,
+                                    8,
+                                    Some(egui::vec2(ui.available_width(), 160.0)),
+                                    None,
+                                    true,
+                                    egui::Margin::symmetric(16, 8),
+                                );
+                            });
+                        super::show_resize_handles(ui, ctx, note_id, false, egui::Color32::BLACK);
+                        layout_icon = ui.ctx().output(|o| o.cursor_icon);
+                    });
+                },
+            );
+        }
+        assert_eq!(layout_icon, egui::CursorIcon::Text);
+
+        source = "- [ ] 买菜".to_string();
+        for _ in 0..3 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![egui::Event::PointerMoved(hover)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        crate::format_bar::show_markdown_editor(
+                            ui,
+                            edit_id,
+                            0,
+                            &mut source,
+                            egui::Color32::BLACK,
+                            8,
+                            Some(egui::vec2(ui.available_width(), 160.0)),
+                            None,
+                            true,
+                            egui::Margin::symmetric(16, 8),
+                        );
+                        super::show_resize_handles(ui, ctx, note_id, false, egui::Color32::BLACK);
+                        icon = ui.ctx().output(|o| o.cursor_icon);
+                    });
+                },
+            );
+        }
+        assert_eq!(icon, egui::CursorIcon::Text);
+    }
+
+    #[test]
     fn preview_zoom_stays_within_range() {
         assert_eq!(clamp_preview_zoom(1.0), 1.0);
         assert_eq!(clamp_preview_zoom(0.01), 0.2);

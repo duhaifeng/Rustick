@@ -99,6 +99,30 @@ pub fn show_markdown_editor(
     interactive: bool,
     margin: Margin,
 ) -> MdEditorOut {
+    let mut changed = false;
+    // 勾选框后面退格时，输入框只会删掉标记字符，列表样式还会把勾选框写回来。
+    if interactive && ui.memory(|mem| mem.has_focus(edit_id)) {
+        let cursor = egui::TextEdit::load_state(ui.ctx(), edit_id)
+            .and_then(|state| state.cursor.char_range())
+            .filter(|range| range.primary.index == range.secondary.index)
+            .map(|range| range.primary.index);
+        if let Some(cursor) = cursor {
+            if ui.input(|i| i.key_pressed(egui::Key::Backspace)) {
+                // rustick-app/src/md.rs backspace_todo_marker
+                if let Some((next, new_cursor)) = md::backspace_todo_marker(source, cursor) {
+                    ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace));
+                    *source = next;
+                    changed = true;
+                    if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), edit_id) {
+                        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+                            egui::text::CCursor::new(new_cursor),
+                        )));
+                        egui::TextEdit::store_state(ui.ctx(), edit_id, state);
+                    }
+                }
+            }
+        }
+    }
     let parsed = md::parse(source);
     let mut visible = parsed.visible.clone();
     let source_snapshot = source.clone();
@@ -126,10 +150,28 @@ pub fn show_markdown_editor(
         theme::layout_visible(ui, &view, wrap_width, ink)
     };
     let output = edit.layouter(&mut layouter).show(ui);
-    let mut changed = false;
     if output.response.changed() && visible != parsed.visible {
         *source = md::replace_visible(source, &visible);
         changed = true;
+    }
+    if interactive {
+        if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
+            let open = theme::TODO_OPEN.chars().next();
+            let done = theme::TODO_DONE.chars().next();
+            let over_box = output.galley.rows.iter().any(|row| {
+                row.glyphs.iter().any(|glyph| {
+                    (Some(glyph.chr) == open || Some(glyph.chr) == done)
+                        && Rect::from_min_size(
+                            output.galley_pos + glyph.pos.to_vec2() + glyph.uv_rect.offset,
+                            glyph.uv_rect.size,
+                        )
+                        .contains(pointer)
+                })
+            });
+            if over_box {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+            }
+        }
     }
     if interactive && output.response.clicked() {
         if let Some(range) = output.cursor_range {
@@ -233,6 +275,7 @@ pub fn show_format_bar(
     let style = md::selection_style(source, saved.start, saved.end);
     let mut changed = false;
     let bar_pos = Pos2::new(saved.rect.center().x, saved.rect.top() - 8.0);
+    let mut heading_x = egui::Rangef::NOTHING;
     let area = egui::Area::new(Id::new(("format-bar", saved.edit_id)))
         .order(egui::Order::Foreground)
         .pivot(Align2::CENTER_BOTTOM)
@@ -305,7 +348,9 @@ pub fn show_format_bar(
                         } else {
                             format!("H{}", style.heading)
                         };
-                        if heading_button(ui, &heading_label, ink, style.heading > 0).clicked() {
+                        let heading = heading_button(ui, &heading_label, ink, style.heading > 0);
+                        heading_x = heading.rect.x_range();
+                        if heading.clicked() {
                             state.heading_open = !state.heading_open;
                             state.color_open = false;
                             state.bg_open = false;
@@ -342,7 +387,9 @@ pub fn show_format_bar(
         );
     }
     if state.heading_open {
-        changed |= show_heading_menu(ui, ctx, state, source, &saved, ink, card, area.response.rect);
+        // 横向对齐标题按钮，纵向贴着样式栏底边。
+        let anchor = Rect::from_x_y_ranges(heading_x, area.response.rect.y_range());
+        changed |= show_heading_menu(ui, ctx, state, source, &saved, ink, card, anchor);
     }
 
     if changed {
@@ -390,7 +437,7 @@ fn icon_button(
         rect.center(),
         Align2::CENTER_CENTER,
         icon,
-        theme::icon(16.0),
+        theme::icon(17.0),
         ink,
     );
     resp.on_hover_text(tip)
@@ -406,7 +453,7 @@ fn color_button(ui: &mut Ui) -> egui::Response {
         rect.center(),
         Align2::CENTER_CENTER,
         "A",
-        theme::bold(14.0),
+        FontId::proportional(15.0),
         Color32::from_rgb(TEXT_COLOR_ICON[0], TEXT_COLOR_ICON[1], TEXT_COLOR_ICON[2]),
     );
     resp.on_hover_text(tr("字体颜色", "Font color"))
@@ -432,7 +479,7 @@ fn background_button(ui: &mut Ui, ink: Color32, color: Option<[u8; 3]>) -> egui:
         rect.center(),
         Align2::CENTER_CENTER,
         "A",
-        theme::bold(14.0),
+        FontId::proportional(14.0),
         ink,
     );
     resp.on_hover_text(tr("背景色", "Background"))
@@ -803,6 +850,140 @@ mod tests {
         background_shortcuts, observe_note_body, redo_note_body, undo_note_body, SourceHistory,
         PRESET_BACKGROUNDS, PRESET_COLORS,
     };
+
+    #[test]
+    fn text_area_keeps_the_text_cursor_away_from_todo_boxes() {
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let edit_id = egui::Id::new("test-todo-cursor");
+        let mut source = "- [ ] 买菜".to_string();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0));
+        let mut box_rect = egui::Rect::NOTHING;
+        let mut text_pos = egui::Pos2::ZERO;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let parsed = crate::md::parse(&source);
+                    let galley =
+                        crate::theme::layout_visible(ui, &parsed, 360.0, egui::Color32::BLACK);
+                    let origin = ui.cursor().min + egui::vec2(8.0, 8.0);
+                    let glyph = &galley.rows[0].glyphs[0];
+                    box_rect = egui::Rect::from_min_size(
+                        origin + glyph.pos.to_vec2() + glyph.uv_rect.offset,
+                        glyph.uv_rect.size,
+                    );
+                    let text = &galley.rows[0].glyphs[2];
+                    text_pos = origin + text.pos.to_vec2() + egui::vec2(text.advance_width * 0.5, -4.0);
+                });
+            },
+        );
+
+        let mut hover_and_cursor = |pos: egui::Pos2| {
+            let mut icon = egui::CursorIcon::Default;
+            for _ in 0..3 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events: vec![egui::Event::PointerMoved(pos)],
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            super::show_markdown_editor(
+                                ui,
+                                edit_id,
+                                0,
+                                &mut source,
+                                egui::Color32::BLACK,
+                                4,
+                                Some(egui::vec2(360.0, 120.0)),
+                                None,
+                                true,
+                                egui::Margin::same(8),
+                            );
+                            icon = ui.ctx().output(|o| o.cursor_icon);
+                        });
+                    },
+                );
+            }
+            icon
+        };
+        assert_eq!(hover_and_cursor(text_pos), egui::CursorIcon::Text);
+        assert_eq!(
+            hover_and_cursor(box_rect.center()),
+            egui::CursorIcon::Default
+        );
+        // 正文中间任意一点都应保持文字光标，不能整片都变成箭头。
+        assert_eq!(
+            hover_and_cursor(egui::pos2(120.0, 28.0)),
+            egui::CursorIcon::Text
+        );
+        let mut bad = Vec::new();
+        for x in (20..200).step_by(8) {
+            for y in (16..48).step_by(4) {
+                let pos = egui::pos2(x as f32, y as f32);
+                if box_rect.expand(1.0).contains(pos) {
+                    continue;
+                }
+                let icon = hover_and_cursor(pos);
+                if icon != egui::CursorIcon::Text {
+                    bad.push((pos, icon));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "text cursor lost at {bad:?}");
+    }
+
+    #[test]
+    fn heading_menu_is_centered_under_its_button() {
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let edit_id = egui::Id::new("test-heading-menu");
+        let mut state = super::FormatBarState::new();
+        state.saved = Some(super::SavedSelection {
+            edit_id,
+            part_index: 0,
+            start: 0,
+            end: 2,
+            rect: egui::Rect::from_min_size(egui::pos2(380.0, 200.0), egui::vec2(40.0, 16.0)),
+        });
+        state.heading_open = true;
+        let mut source = "标题".to_string();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            let _ = ctx.run(input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    super::show_format_bar(
+                        ui,
+                        ctx,
+                        &mut state,
+                        &mut source,
+                        egui::Color32::BLACK,
+                        egui::Color32::WHITE,
+                        None,
+                    );
+                });
+            });
+        }
+        let area = |name: &str| {
+            ctx.memory(|mem| mem.area_rect(egui::Id::new((name, edit_id))))
+                .unwrap()
+        };
+        // 标题按钮排在最后：右侧是内边距 6、边框 1，按钮宽 44。
+        let button_center = area("format-bar").right() - 6.0 - 1.0 - 22.0;
+        let offset = area("format-heading").center().x - button_center;
+        assert!(offset.abs() <= 1.5, "menu is {offset} off the button");
+    }
 
     #[test]
     fn background_shortcuts_start_with_no_background() {

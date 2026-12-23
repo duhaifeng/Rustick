@@ -92,9 +92,17 @@ pub fn bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("bold".into()))
 }
 
-/// 工具栏图标字体（Phosphor Bold，MIT 许可见 packaging/phosphor-LICENSE）。
+pub(crate) const TODO_OPEN: &str = "\u{E45E}";
+pub(crate) const TODO_DONE: &str = "\u{E186}";
+
+/// 工具栏图标字体（Phosphor Regular，MIT 许可见 packaging/phosphor-LICENSE）。
 pub fn icon(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("icons".into()))
+}
+
+/// 待办勾选框。同一套图标略向下移，和正文中线对齐。
+pub fn todo_icon(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("todo-icons".into()))
 }
 
 /// 便签正文的字体样式，字号跟随设置。
@@ -143,13 +151,16 @@ pub fn layout_visible(
         job.append("", 0.0, format);
     } else {
         let mut i = 0;
+        let is_box = |k: usize| {
+            view.chars[k].style.list_marker && matches!(view.chars[k].ch, '☐' | '☑')
+        };
         while i < view.chars.len() {
             let style = view.chars[i].style;
             let mut j = i + 1;
-            while j < view.chars.len() && view.chars[j].style == style {
+            while j < view.chars.len() && view.chars[j].style == style && !is_box(i) && !is_box(j) {
                 j += 1;
             }
-            let run: String = view.chars[i..j].iter().map(|c| c.ch).collect();
+            let mut run: String = view.chars[i..j].iter().map(|c| c.ch).collect();
             let size = heading_size(base.size, style.heading);
             let font_id = if style.bold || style.heading > 0 {
                 bold(size)
@@ -161,6 +172,11 @@ pub fn layout_visible(
                 .map(|rgb| Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
                 .unwrap_or(color);
             let mut format = egui::TextFormat::simple(font_id, run_color);
+            // 勾选框换成图标字体，两种状态同宽同高。字符数不变，光标位置不受影响。
+            if is_box(i) {
+                run = if view.chars[i].ch == '☑' { TODO_DONE } else { TODO_OPEN }.to_string();
+                format.font_id = todo_icon(size * 1.1);
+            }
             format.italics = style.italic;
             format.line_height = Some(note_line_height(size));
             if let Some(rgb) = style.background {
@@ -382,11 +398,24 @@ fn install_fonts(ctx: &egui::Context, font_family: &str) {
         .insert(FontFamily::Name("bold".into()), strong);
     fonts.font_data.insert(
         "icons".into(),
-        FontData::from_static(include_bytes!("../../../packaging/phosphor-bold.ttf")).into(),
+        FontData::from_static(include_bytes!("../../../packaging/phosphor.ttf")).into(),
     );
     fonts
         .families
         .insert(FontFamily::Name("icons".into()), vec!["icons".into()]);
+    fonts.font_data.insert(
+        "todo-icons".into(),
+        FontData::from_static(include_bytes!("../../../packaging/phosphor.ttf"))
+            .tweak(FontTweak {
+                y_offset: 1.5,
+                ..Default::default()
+            })
+            .into(),
+    );
+    fonts.families.insert(
+        FontFamily::Name("todo-icons".into()),
+        vec!["todo-icons".into()],
+    );
     ctx.set_fonts(fonts);
 }
 
@@ -462,6 +491,41 @@ mod tests {
     use super::{bold, icon, setup, ui_fonts};
 
     #[test]
+    fn todo_box_does_not_move_when_checked() {
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        let mut boxes = Vec::new();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for source in ["- [ ] 买菜", "- [x] 买菜"] {
+                    let view = crate::md::parse(source);
+                    let galley = super::layout_visible(ui, &view, 300.0, super::ON_ACCENT);
+                    let glyphs = &galley.rows[0].glyphs;
+                    let ink = |i: usize| {
+                        let glyph = &glyphs[i];
+                        egui::Rect::from_min_size(
+                            glyph.pos + glyph.uv_rect.offset,
+                            glyph.uv_rect.size,
+                        )
+                    };
+                    boxes.push((ink(0), ink(2), glyphs.len()));
+                }
+            });
+        });
+        let (open, open_text, open_len) = boxes[0];
+        let (done, done_text, done_len) = boxes[1];
+        for glyph in [super::TODO_OPEN, super::TODO_DONE] {
+            assert!(ctx.fonts(|fonts| fonts.has_glyphs(&icon(16.0), glyph)));
+        }
+        assert_eq!((open_len, done_len), (4, 4));
+        assert_eq!(open_text, done_text, "text moves when checked");
+        assert!((open.min - done.min).length() <= 0.5, "{open:?} vs {done:?}");
+        assert!((open.max - done.max).length() <= 0.5, "{open:?} vs {done:?}");
+        let drop = open.center().y - open_text.center().y;
+        assert!(drop.abs() <= 0.5, "box is {drop} off the text middle");
+    }
+
+    #[test]
     fn toolbar_icons_exist_and_sit_in_the_middle() {
         use crate::format_bar::{
             ICON_BOLD, ICON_BULLETS, ICON_ITALIC, ICON_NUMBERS, ICON_STRIKE, ICON_TODO,
@@ -477,9 +541,9 @@ mod tests {
             ICON_NUMBERS,
             ICON_TODO,
         ] {
-            assert!(ctx.fonts(|fonts| fonts.has_glyphs(&icon(16.0), glyph)));
+            assert!(ctx.fonts(|fonts| fonts.has_glyphs(&icon(17.0), glyph)));
             let galley = ctx.fonts(|fonts| {
-                fonts.layout_no_wrap(glyph.to_owned(), icon(16.0), super::ON_ACCENT)
+                fonts.layout_no_wrap(glyph.to_owned(), icon(17.0), super::ON_ACCENT)
             });
             let offset = galley.mesh_bounds.center() - galley.rect.center();
             assert!(offset.length() <= 1.0, "{glyph:?} is off center by {offset:?}");

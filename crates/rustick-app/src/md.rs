@@ -240,6 +240,37 @@ pub fn toggle_todo(source: &str, start: usize, end: usize) -> String {
     toggle_list(source, start, end, ListKind::Todo { checked: false })
 }
 
+/// 光标在勾选框后面时，退格去掉本行勾选框。返回新文本和光标位置。
+pub fn backspace_todo_marker(source: &str, visible_cursor: usize) -> Option<(String, usize)> {
+    let mut view = parse(source);
+    if visible_cursor == 0 || visible_cursor > view.chars.len() {
+        return None;
+    }
+    let mut line_start = visible_cursor;
+    while line_start > 0 && view.chars[line_start - 1].ch != '\n' {
+        line_start -= 1;
+    }
+    let marker = view.chars.get(line_start)?;
+    if !marker.style.list_marker || !matches!(marker.style.list, ListKind::Todo { .. }) {
+        return None;
+    }
+    let marker_len = view.chars[line_start..]
+        .iter()
+        .take_while(|c| c.style.list_marker)
+        .count();
+    if visible_cursor > line_start + marker_len {
+        return None;
+    }
+    view.chars.drain(line_start..line_start + marker_len);
+    let mut i = line_start;
+    while i < view.chars.len() && view.chars[i].ch != '\n' {
+        view.chars[i].style.list = ListKind::None;
+        view.chars[i].style.list_marker = false;
+        i += 1;
+    }
+    Some((serialize(&view.chars), line_start))
+}
+
 /// 点在待办勾选框上时切换完成状态。点在正文上则不改。
 pub fn toggle_todo_check(source: &str, visible_index: usize) -> Option<String> {
     let mut view = parse(source);
@@ -1045,5 +1076,18 @@ mod tests {
         let open = toggle_todo_check(&checked, 0).expect("marker");
         assert_eq!(visible_text(&open), "☐ 买菜");
         assert!(toggle_todo_check(&open, 2).is_none());
+    }
+
+    #[test]
+    fn backspace_after_todo_marker_removes_the_checkbox() {
+        let source = "- [ ] 买菜";
+        assert_eq!(visible_text(&replace_visible(source, "☐买菜")), "☐ 买菜");
+        let cleared = backspace_todo_marker(source, 2).expect("marker");
+        assert_eq!(visible_text(&cleared.0), "买菜");
+        assert_eq!(cleared.1, 0);
+        assert!(backspace_todo_marker(source, 3).is_none());
+        let second = backspace_todo_marker("- [ ] 一行\n- [x] 二行", 7).expect("second");
+        assert_eq!(visible_text(&second.0), "☐ 一行\n二行");
+        assert_eq!(second.1, 5);
     }
 }
