@@ -576,6 +576,27 @@ impl NoteStore for SqliteStore {
         Ok(out)
     }
 
+    fn list_deleted_notes(&self) -> Result<Vec<Note>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {NOTE_COLUMNS} FROM notes WHERE deleted_at IS NOT NULL
+                 ORDER BY deleted_at DESC"
+            ))
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map([], row_to_note)
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| StoreError::Database(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
     fn get_note(&self, id: Uuid) -> Result<Option<Note>, StoreError> {
         let conn = self
             .conn
@@ -650,6 +671,60 @@ impl NoteStore for SqliteStore {
             .unwrap_or_else(|| WindowState::default_for(id));
         ws.open = false;
         self.upsert_window_state(&ws)?;
+        Ok(())
+    }
+
+    fn restore_note(&self, id: Uuid) -> Result<(), StoreError> {
+        let mut note = self
+            .get_note(id)?
+            .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
+        if !note.is_deleted() {
+            return Err(StoreError::Invalid(id.to_string()));
+        }
+        note.restore();
+        if !note.group_name.is_empty() {
+            // rustick-store/src/sqlite.rs SqliteStore::list_groups
+            let groups = self.list_groups()?;
+            if !groups.iter().any(|name| name == &note.group_name) {
+                note.group_name.clear();
+            }
+        }
+        // rustick-core/src/store.rs NoteStore::upsert_note
+        self.upsert_note(&note)
+    }
+
+    fn purge_note(&self, id: Uuid) -> Result<(), StoreError> {
+        let note = self
+            .get_note(id)?
+            .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
+        if !note.is_deleted() {
+            return Err(StoreError::Invalid(id.to_string()));
+        }
+        // rustick-core/src/store.rs NoteStore::list_attachments
+        let attachments = self.list_attachments(id)?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        conn.execute(
+            "DELETE FROM attachments WHERE note_id = ?1",
+            params![id.to_string()],
+        )
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+        conn.execute(
+            "DELETE FROM window_state WHERE note_id = ?1",
+            params![id.to_string()],
+        )
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+        conn.execute("DELETE FROM notes WHERE id = ?1", params![id.to_string()])
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        drop(conn);
+        for att in attachments {
+            let abs = self.attachment_absolute_path(&att);
+            let _ = fs::remove_file(abs);
+        }
+        let dir = attachments_dir(&self.data_dir).join(id.to_string());
+        let _ = fs::remove_dir(dir);
         Ok(())
     }
 
@@ -1082,5 +1157,74 @@ mod tests {
         store.reorder_note(c.id, None).unwrap();
         let ids: Vec<_> = store.list_notes().unwrap().into_iter().map(|n| n.id).collect();
         assert_eq!(ids, vec![a.id, b.id, c.id]);
+    }
+
+    #[test]
+    fn list_deleted_notes_returns_soft_deleted() {
+        let (_dir, store) = temp_store();
+        let keep = Note::new("keep");
+        let gone = Note::new("gone");
+        store.upsert_note(&keep).unwrap();
+        store.upsert_note(&gone).unwrap();
+        store.soft_delete_note(gone.id).unwrap();
+
+        let deleted = store.list_deleted_notes().unwrap();
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].id, gone.id);
+        assert!(deleted[0].is_deleted());
+        assert_eq!(store.list_notes().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn restore_note_returns_to_live_list() {
+        let (_dir, store) = temp_store();
+        let mut note = Note::new("back");
+        note.group_name = "工作".into();
+        store.upsert_note(&note).unwrap();
+        store.soft_delete_note(note.id).unwrap();
+
+        store.restore_note(note.id).unwrap();
+        let loaded = store.get_note(note.id).unwrap().unwrap();
+        assert!(!loaded.is_deleted());
+        assert_eq!(loaded.group_name, "工作");
+        assert_eq!(store.list_notes().unwrap().len(), 1);
+        assert!(store.list_deleted_notes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn restore_note_falls_back_when_group_gone() {
+        let (_dir, store) = temp_store();
+        let mut note = Note::new("orphan");
+        note.group_name = "工作".into();
+        store.upsert_note(&note).unwrap();
+        store.soft_delete_note(note.id).unwrap();
+        store.delete_group("工作").unwrap();
+
+        store.restore_note(note.id).unwrap();
+        let loaded = store.get_note(note.id).unwrap().unwrap();
+        assert!(!loaded.is_deleted());
+        assert_eq!(loaded.group_name, "");
+    }
+
+    #[test]
+    fn purge_note_removes_row_attachments_and_window() {
+        let (_dir, store) = temp_store();
+        let note = Note::new("purge");
+        store.upsert_note(&note).unwrap();
+        let att = store
+            .add_attachment(note.id, "a.png", "image/png", b"\x89PNG")
+            .unwrap();
+        let path = store.attachment_absolute_path(&att);
+        let mut ws = WindowState::default_for(note.id);
+        ws.open = false;
+        store.upsert_window_state(&ws).unwrap();
+        store.soft_delete_note(note.id).unwrap();
+
+        store.purge_note(note.id).unwrap();
+        assert!(store.get_note(note.id).unwrap().is_none());
+        assert!(store.list_attachments(note.id).unwrap().is_empty());
+        assert!(store.get_window_state(note.id).unwrap().is_none());
+        assert!(!path.exists());
+        assert!(store.list_deleted_notes().unwrap().is_empty());
     }
 }

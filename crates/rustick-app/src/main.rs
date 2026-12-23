@@ -1,6 +1,8 @@
 mod app;
+mod format_bar;
 mod i18n;
 mod manager;
+mod md;
 mod sticky;
 mod theme;
 mod tray;

@@ -16,6 +16,8 @@ pub enum AppAction {
     OpenSticky(Uuid),
     HideSticky(Uuid),
     DeleteNote(Uuid),
+    RestoreNote(Uuid),
+    PurgeNote(Uuid),
     ShowAll,
     HideAll,
     OpenManager,
@@ -232,8 +234,24 @@ impl RustickApp {
 
     fn delete_note(&mut self, id: Uuid) {
         self.hide_sticky(id);
+        // rustick-core/src/store.rs NoteStore::soft_delete_note
         if let Err(e) = self.store.soft_delete_note(id) {
             self.status = Some(format!("{}: {e}", tr("删除失败", "Delete failed")));
+        }
+    }
+
+    fn restore_note(&mut self, id: Uuid) {
+        // rustick-core/src/store.rs NoteStore::restore_note
+        if let Err(e) = self.store.restore_note(id) {
+            self.status = Some(format!("{}: {e}", tr("恢复失败", "Restore failed")));
+        }
+    }
+
+    fn purge_note(&mut self, id: Uuid) {
+        self.hide_sticky(id);
+        // rustick-core/src/store.rs NoteStore::purge_note
+        if let Err(e) = self.store.purge_note(id) {
+            self.status = Some(format!("{}: {e}", tr("彻底删除失败", "Permanent delete failed")));
         }
     }
 
@@ -433,6 +451,8 @@ impl RustickApp {
                 }
                 AppAction::HideSticky(id) => self.hide_sticky(id),
                 AppAction::DeleteNote(id) => self.delete_note(id),
+                AppAction::RestoreNote(id) => self.restore_note(id),
+                AppAction::PurgeNote(id) => self.purge_note(id),
                 AppAction::ShowAll => self.show_all(),
                 AppAction::HideAll => self.hide_all(),
                 AppAction::OpenManager => {

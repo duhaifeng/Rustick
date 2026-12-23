@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use egui::ecolor::Hsva;
 use egui::viewport::ResizeDirection;
 use egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Margin, Pos2, Rect,
+    self, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Margin, Pos2, Rect,
     RichText, Sense, Shadow, Stroke, Ui, Vec2, ViewportBuilder, ViewportCommand, ViewportId,
 };
 use rustick_core::{Note, NoteColor, NoteStore, WindowState, MAX_OPACITY, MIN_OPACITY};
@@ -34,7 +34,7 @@ pub struct StickyUiState {
     pub cached_win: WindowState,
     /// First frame applies saved size and position; later frames follow the real window.
     placed: bool,
-    tools_open: bool,
+    opacity_open: bool,
     color_open: bool,
     /// 自绘调色盘的 HSV 状态，单独保存以免灰色/黑色时丢失色相。
     picker_hsva: Hsva,
@@ -45,6 +45,7 @@ pub struct StickyUiState {
     title_before: String,
     /// 标题输入框真正拿到过焦点后，失焦才算退出，避免刚双击就被关掉。
     title_focus_seen: bool,
+    format_bar: crate::format_bar::FormatBarState,
 }
 
 impl StickyUiState {
@@ -65,7 +66,7 @@ impl StickyUiState {
             preview: ImagePreview::new(),
             cached_win: WindowState::default_for(id),
             placed: false,
-            tools_open: false,
+            opacity_open: false,
             color_open: false,
             picker_hsva: Hsva::from_srgb({
                 let (r, g, b) = paper_rgb(note_color);
@@ -76,6 +77,7 @@ impl StickyUiState {
             title_before: String::new(),
             title_focus_seen: false,
             geom_dirty: false,
+            format_bar: crate::format_bar::FormatBarState::new(),
         }
     }
 }
@@ -162,7 +164,7 @@ pub fn show_sticky_viewport(
     let bar_h = 42.0;
     let width = state.cached_win.width.max(260.0);
     let height = if state.note.collapsed {
-        bar_h
+        collapsed_window_height(state, bar_h)
     } else {
         state.cached_win.height.max(180.0)
     };
@@ -175,7 +177,14 @@ pub fn show_sticky_viewport(
         .with_transparent(true)
         .with_taskbar(false)
         .with_icon(shared_icon())
-        .with_min_inner_size([260.0, if state.note.collapsed { bar_h } else { 180.0 }]);
+        .with_min_inner_size([
+            260.0,
+            if state.note.collapsed {
+                collapsed_window_height(state, bar_h)
+            } else {
+                180.0
+            },
+        ]);
     // Re-applying inner size every frame snaps the window back and makes resize look broken.
     if realize {
         let pos_y = if state.cached_win.pos_y < 8.0 {
@@ -195,7 +204,7 @@ pub fn show_sticky_viewport(
     let ink = ink_on(state.note.color);
     let paper = color_to_egui(state.note.color, state.note.opacity);
     let bar = bar_tint(state.note.color);
-    let mut menu_anchor: Option<Rect> = None;
+    let mut opacity_anchor: Option<Rect> = None;
     let mut color_anchor: Option<Rect> = None;
 
     ctx.show_viewport_immediate(viewport_id, builder, |ctx, _class| {
@@ -255,7 +264,7 @@ pub fn show_sticky_viewport(
                     state.title_before.clone_from(&state.note.title);
                 }
                 state.title_editing = true;
-                state.tools_open = false;
+                state.opacity_open = false;
                 state.color_open = false;
             }
 
@@ -289,14 +298,24 @@ pub fn show_sticky_viewport(
                             egui::WindowLevel::Normal
                         }));
                     }
-                    let menu_resp = tool_button(ui, ToolIcon::More, ink, tr("插入、透明度、删除", "Insert, opacity, delete"));
-                    if menu_resp.clicked() {
-                        state.tools_open = !state.tools_open;
-                        if state.tools_open {
+                    let opacity_resp =
+                        tool_button(ui, ToolIcon::Opacity, ink, tr("透明度", "Opacity"));
+                    if opacity_resp.clicked() {
+                        state.opacity_open = !state.opacity_open;
+                        if state.opacity_open {
                             state.color_open = false;
                         }
                     }
-                    menu_anchor = Some(menu_resp.rect);
+                    opacity_anchor = Some(opacity_resp.rect);
+                    if !state.note.readonly && !state.note.collapsed {
+                        if tool_button(ui, ToolIcon::Image, ink, tr("插入图片", "Insert Image"))
+                            .clicked()
+                        {
+                            state.opacity_open = false;
+                            state.color_open = false;
+                            start_image_pick(ctx, state);
+                        }
+                    }
 
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.add_space(8.0);
@@ -316,7 +335,7 @@ pub fn show_sticky_viewport(
                         if swatch_resp.clicked() {
                             state.color_open = !state.color_open;
                             if state.color_open {
-                                state.tools_open = false;
+                                state.opacity_open = false;
                                 let (r, g, b) = paper_rgb(state.note.color);
                                 state.picker_hsva = Hsva::from_srgb([r, g, b]);
                             }
@@ -332,8 +351,8 @@ pub fn show_sticky_viewport(
             if let Some(anchor) = color_anchor {
                 show_color_popup(ui, ctx, state, ink, anchor);
             }
-            if let Some(anchor) = menu_anchor {
-                show_tools_popup(ui, ctx, state, actions, id, ink, anchor);
+            if let Some(anchor) = opacity_anchor {
+                show_opacity_popup(ui, ctx, state, ink, anchor);
             }
 
             if let Some(err) = &state.error {
@@ -366,6 +385,9 @@ pub fn show_sticky_viewport(
         if realize {
             state.placed = true;
         } else {
+            if state.note.collapsed {
+                fit_collapsed_opacity_window(ctx, state, bar_h);
+            }
             sync_geometry(ctx, state, bar_h);
         }
     });
@@ -395,7 +417,8 @@ enum ToolIcon {
     Expand,
     PinOn,
     PinOff,
-    More,
+    Image,
+    Opacity,
 }
 
 fn tool_button(ui: &mut Ui, icon: ToolIcon, ink: Color32, tip: &str) -> egui::Response {
@@ -437,24 +460,91 @@ fn tool_button(ui: &mut Ui, icon: ToolIcon, ink: Color32, tip: &str) -> egui::Re
             );
         }
         ToolIcon::PinOff | ToolIcon::PinOn => {
-            let head = center + Vec2::new(0.0, -3.0);
-            if matches!(icon, ToolIcon::PinOn) {
-                painter.circle_filled(head, 3.4, ink);
-            } else {
-                painter.circle_stroke(head, 3.4, stroke);
-            }
-            painter.line_segment(
-                [head + Vec2::new(0.0, 3.4), center + Vec2::new(0.0, 7.0)],
+            paint_pin(painter, center, ink, matches!(icon, ToolIcon::PinOn));
+        }
+        ToolIcon::Image => {
+            let frame = Rect::from_center_size(center, Vec2::new(14.0, 12.0));
+            painter.rect_stroke(
+                frame,
+                CornerRadius::same(2),
                 stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.circle_filled(frame.left_top() + Vec2::new(4.0, 3.5), 1.4, ink);
+            painter.line_segment(
+                [
+                    frame.left_bottom() + Vec2::new(2.0, -2.5),
+                    frame.center() + Vec2::new(-0.5, 1.0),
+                ],
+                Stroke::new(1.3_f32, ink),
+            );
+            painter.line_segment(
+                [
+                    frame.center() + Vec2::new(-0.5, 1.0),
+                    frame.right_bottom() + Vec2::new(-2.0, -3.5),
+                ],
+                Stroke::new(1.3_f32, ink),
             );
         }
-        ToolIcon::More => {
-            for dx in [-5.5, 0.0, 5.5] {
-                painter.circle_filled(center + Vec2::new(dx, 0.0), 1.4, ink);
-            }
+        ToolIcon::Opacity => {
+            painter.circle_stroke(center, 6.2, stroke);
+            painter.circle_filled(center, 3.2, ink.gamma_multiply(0.45));
         }
     }
     resp.on_hover_text(tip)
+}
+
+fn paint_pin(painter: &egui::Painter, center: Pos2, ink: Color32, pinned: bool) {
+    // 右半边轮廓的 (x, y, 圆角)，从参考图描下来：针朝 +y，宽沿在 y=0，左半边镜像。
+    const HALF: [(f32, f32, f32); 4] = [
+        (4.5, -12.9, 1.3),
+        (4.1, -5.2, 2.2),
+        (6.7, -1.6, 1.0),
+        (6.7, 0.0, 0.8),
+    ];
+    const SCALE: f32 = 0.65;
+    // 整体顺时针转 45°，针尖朝左下。
+    let map = |p: Vec2| {
+        let (x, y) = (p.x * SCALE, (p.y + 1.2) * SCALE);
+        center + Vec2::new(x - y, x + y) * std::f32::consts::FRAC_1_SQRT_2
+    };
+    let corners: Vec<(Vec2, f32)> = HALF
+        .iter()
+        .map(|&(x, y, r)| (Vec2::new(x, y), r))
+        .chain(HALF.iter().rev().map(|&(x, y, r)| (Vec2::new(-x, y), r)))
+        .collect();
+    let n = corners.len();
+    let mut outline = Vec::with_capacity(n * 7);
+    for (i, &(corner, radius)) in corners.iter().enumerate() {
+        let toward = |other: Vec2| {
+            let edge = other - corner;
+            corner + edge * (radius / edge.length()).min(0.5)
+        };
+        let start = toward(corners[(i + n - 1) % n].0);
+        let end = toward(corners[(i + 1) % n].0);
+        for step in 0..=6 {
+            let t = step as f32 / 6.0;
+            let u = 1.0 - t;
+            outline.push(map(start * (u * u) + corner * (2.0 * u * t) + end * (t * t)));
+        }
+    }
+    let stroke = Stroke::new(1.3_f32, ink);
+    if pinned {
+        // 轮廓有内凹，convex_polygon 填不对，从内部一点铺三角形；边缘由下面的描边抗锯齿。
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(map(Vec2::new(0.0, -4.0)), ink);
+        let count = outline.len() as u32;
+        for (i, &pos) in outline.iter().enumerate() {
+            mesh.colored_vertex(pos, ink);
+            let i = i as u32;
+            mesh.add_triangle(0, i + 1, (i + 1) % count + 1);
+        }
+        painter.add(egui::Shape::mesh(mesh));
+    }
+    painter.add(egui::Shape::closed_line(outline, stroke));
+    let tip = map(Vec2::new(0.0, 10.6));
+    painter.line_segment([map(Vec2::ZERO), tip], stroke);
+    painter.circle_filled(tip, stroke.width * 0.5, ink);
 }
 
 fn show_title(ui: &mut Ui, state: &mut StickyUiState, ink: Color32) {
@@ -521,6 +611,27 @@ fn show_title(ui: &mut Ui, state: &mut StickyUiState, ink: Color32) {
     }
 }
 
+fn collapsed_window_height(state: &StickyUiState, bar_h: f32) -> f32 {
+    if state.opacity_open {
+        bar_h + 150.0
+    } else {
+        bar_h
+    }
+}
+
+fn fit_collapsed_opacity_window(ctx: &egui::Context, state: &StickyUiState, bar_h: f32) {
+    let want_h = collapsed_window_height(state, bar_h);
+    let size = ctx.screen_rect().size();
+    if (size.y - want_h).abs() <= 1.5 {
+        return;
+    }
+    ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(260.0, want_h)));
+    ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
+        size.x.max(260.0),
+        want_h,
+    )));
+}
+
 fn toggle_collapsed(ctx: &egui::Context, state: &mut StickyUiState, bar_h: f32) {
     if !state.note.collapsed {
         if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
@@ -529,7 +640,7 @@ fn toggle_collapsed(ctx: &egui::Context, state: &mut StickyUiState, bar_h: f32) 
                 state.cached_win.height = rect.height().max(180.0);
             }
         }
-        state.tools_open = false;
+        state.opacity_open = false;
         state.color_open = false;
         state.title_editing = false;
         state.title_focus_seen = false;
@@ -538,11 +649,15 @@ fn toggle_collapsed(ctx: &egui::Context, state: &mut StickyUiState, bar_h: f32) 
     mark_dirty(state);
     let width = state.cached_win.width.max(260.0);
     let height = if state.note.collapsed {
-        bar_h
+        collapsed_window_height(state, bar_h)
     } else {
         state.cached_win.height.max(180.0)
     };
-    let min_h = if state.note.collapsed { bar_h } else { 180.0 };
+    let min_h = if state.note.collapsed {
+        collapsed_window_height(state, bar_h)
+    } else {
+        180.0
+    };
     ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(260.0, min_h)));
     ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(width, height)));
 }
@@ -639,7 +754,7 @@ fn show_color_popup(
 }
 
 /// 自绘紧凑调色盘：饱和度/明度方块 + 胶囊色相条。返回值表示颜色是否被用户修改。
-fn custom_color_picker(ui: &mut Ui, hsva: &mut Hsva) -> bool {
+pub(crate) fn custom_color_picker(ui: &mut Ui, hsva: &mut Hsva) -> bool {
     let mut changed = false;
     let width = ui.available_width();
 
@@ -750,23 +865,21 @@ fn note_color_from_picker(color: Color32) -> NoteColor {
     NoteColor::Custom(rgb.0, rgb.1, rgb.2)
 }
 
-fn show_tools_popup(
+fn show_opacity_popup(
     ui: &mut Ui,
     ctx: &egui::Context,
     state: &mut StickyUiState,
-    actions: &mut Vec<AppAction>,
-    id: Uuid,
     ink: Color32,
     anchor: Rect,
 ) {
-    if !state.tools_open {
+    if !state.opacity_open {
         return;
     }
     let card = menu_card(state.note.color);
-    let area = egui::Area::new(Id::new(("sticky-tools", id)))
+    let area = egui::Area::new(Id::new(("sticky-opacity", state.note.id)))
         .order(egui::Order::Foreground)
-        .pivot(Align2::RIGHT_TOP)
-        .fixed_pos(anchor.right_bottom() + Vec2::new(0.0, 4.0))
+        .pivot(Align2::CENTER_TOP)
+        .fixed_pos(anchor.center_bottom() + Vec2::new(0.0, 4.0))
         .constrain(true)
         .show(ctx, |ui| {
             Frame::new()
@@ -779,52 +892,12 @@ fn show_tools_popup(
                     spread: 0,
                     color: Color32::from_black_alpha(56),
                 })
-                .inner_margin(Margin::same(6))
+                .inner_margin(Margin::symmetric(8, 10))
                 .show(ui, |ui| {
-                    ui.set_min_width(200.0);
-                    ui.set_max_width(220.0);
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    if !state.note.readonly {
-                        if menu_row(ui, tr("插入图片", "Insert Image"), ink, false).clicked() {
-                            state.tools_open = false;
-                            if state.image_pick_rx.is_none() {
-                                let (tx, rx) = mpsc::channel();
-                                state.image_pick_rx = Some(rx);
-                                // 对话框会堵住调用线程。放在后台，Wayland 事件循环才能继续转。
-                                std::thread::spawn(move || {
-                                    let path = rfd::FileDialog::new()
-                                        .set_title(tr("插入图片", "Insert Image"))
-                                        .add_filter(tr("图片", "Images"), &["png", "jpg", "jpeg", "gif", "webp"])
-                                        .pick_file();
-                                    let _ = tx.send(path);
-                                });
-                                ctx.request_repaint_after(Duration::from_millis(50));
-                            }
-                        }
-                        if menu_row(ui, tr("加粗", "Bold"), ink, false).clicked() {
-                            wrap_selection_or_insert(&mut state.note.body, "**", "**");
-                            mark_dirty(state);
-                            state.tools_open = false;
-                        }
-                        if menu_row(ui, tr("列表", "List"), ink, false).clicked() {
-                            state.note.body.push_str("\n- ");
-                            mark_dirty(state);
-                            state.tools_open = false;
-                        }
-                        menu_rule(ui);
-                        ui.add_space(2.0);
-                    }
-                    ui.label(RichText::new(tr("透明度", "Opacity")).color(ink).size(13.0));
                     if opacity_slider(ui, &mut state.note.opacity, ink) {
                         let o = state.note.opacity;
                         state.note.set_opacity(o);
                         mark_dirty(state);
-                    }
-                    menu_rule(ui);
-                    if menu_row(ui, tr("删除便签", "Delete Note"), Color32::from_rgb(176, 42, 42), true).clicked()
-                    {
-                        actions.push(AppAction::DeleteNote(id));
-                        state.tools_open = false;
                     }
                 });
         });
@@ -833,7 +906,7 @@ fn show_tools_popup(
         ui.input(|i| (i.key_pressed(egui::Key::Escape), i.pointer.latest_pos()));
     let on_button = pointer.is_some_and(|pos| anchor.contains(pos));
     if escape || (area.response.clicked_elsewhere() && !on_button) {
-        state.tools_open = false;
+        state.opacity_open = false;
     }
 }
 
@@ -844,27 +917,6 @@ fn menu_card(color: NoteColor) -> Color32 {
         ((g as u16 + 255) / 2) as u8,
         ((b as u16 + 250) / 2) as u8,
     )
-}
-
-fn menu_row(ui: &mut Ui, label: &str, color: Color32, danger: bool) -> egui::Response {
-    let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
-    if resp.hovered() {
-        let fill = if danger {
-            Color32::from_rgba_unmultiplied(176, 42, 42, 28)
-        } else {
-            Color32::from_black_alpha(18)
-        };
-        ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
-    }
-    ui.painter().text(
-        rect.left_center() + Vec2::new(10.0, 0.0),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(14.0),
-        color,
-    );
-    resp
 }
 
 fn menu_rule(ui: &mut Ui) {
@@ -878,19 +930,18 @@ fn menu_rule(ui: &mut Ui) {
 }
 
 fn opacity_slider(ui: &mut Ui, opacity: &mut f32, ink: Color32) -> bool {
-    let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click_and_drag());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 112.0), Sense::click_and_drag());
     let track = Rect::from_center_size(
-        rect.center() + Vec2::new(0.0, 1.0),
-        Vec2::new((rect.width() - 20.0).max(40.0), 4.0),
+        rect.center(),
+        Vec2::new(4.0, (rect.height() - 20.0).max(40.0)),
     );
     ui.painter()
         .rect_filled(track, CornerRadius::same(2), Color32::from_black_alpha(36));
     let t = ((*opacity - MIN_OPACITY) / (MAX_OPACITY - MIN_OPACITY)).clamp(0.0, 1.0);
-    let knob_x = egui::lerp(track.left()..=track.right(), t);
-    let filled = Rect::from_min_max(track.min, Pos2::new(knob_x, track.bottom()));
+    let knob_y = egui::lerp(track.bottom()..=track.top(), t);
+    let filled = Rect::from_min_max(Pos2::new(track.left(), knob_y), track.max);
     ui.painter().rect_filled(filled, CornerRadius::same(2), ink);
-    let knob = Pos2::new(knob_x, track.center().y);
+    let knob = Pos2::new(track.center().x, knob_y);
     ui.painter().circle_filled(knob, 7.0, Color32::WHITE);
     ui.painter()
         .circle_stroke(knob, 7.0, Stroke::new(1.5_f32, ink));
@@ -900,7 +951,7 @@ fn opacity_slider(ui: &mut Ui, opacity: &mut f32, ink: Color32) -> bool {
     let Some(pointer) = resp.interact_pointer_pos() else {
         return false;
     };
-    let next_t = ((pointer.x - track.left()) / track.width()).clamp(0.0, 1.0);
+    let next_t = ((track.bottom() - pointer.y) / track.height()).clamp(0.0, 1.0);
     let next = MIN_OPACITY + next_t * (MAX_OPACITY - MIN_OPACITY);
     if (next - *opacity).abs() < 0.001 {
         return false;
@@ -1017,7 +1068,8 @@ fn sync_geometry(ctx: &egui::Context, state: &mut StickyUiState, bar_h: f32) {
     let mut changed = false;
     if size.x.is_finite() && size.y.is_finite() && size.x >= 40.0 && size.y >= 20.0 {
         if state.note.collapsed {
-            if size.y <= bar_h + 8.0 && (size.x - state.cached_win.width).abs() > 1.5 {
+            let collapsed_h = collapsed_window_height(state, bar_h);
+            if size.y <= collapsed_h + 8.0 && (size.x - state.cached_win.width).abs() > 1.5 {
                 state.cached_win.width = size.x.max(260.0);
                 changed = true;
             }
@@ -1097,12 +1149,6 @@ pub fn flush_geometry(store: &SqliteStore, state: &mut StickyUiState) {
     if store.upsert_window_state(&state.cached_win).is_ok() {
         state.geom_dirty = false;
     }
-}
-
-fn wrap_selection_or_insert(body: &mut String, left: &str, right: &str) {
-    body.push_str(left);
-    body.push_str(tr("文本", "text"));
-    body.push_str(right);
 }
 
 fn attach_image(
@@ -1277,6 +1323,53 @@ pub(crate) fn remove_image_markdown(body: &mut String, id: Uuid) {
     }
 }
 
+/// 正文和撤销记录都不再引用的附件才删掉，这样 Cmd+Z 还能把图片找回来。
+pub(crate) fn remove_forgotten_attachments(
+    store: &SqliteStore,
+    note_id: Uuid,
+    body: &str,
+    history_bodies: &[String],
+) {
+    let mut keep = HashSet::new();
+    let mut sources = Vec::with_capacity(history_bodies.len() + 1);
+    sources.push(body);
+    sources.extend(history_bodies.iter().map(String::as_str));
+    for source in sources {
+        let mut from = 0;
+        while let Some((_, end, id)) = next_attachment_markdown(source, from) {
+            keep.insert(id);
+            from = end;
+        }
+    }
+    for att in store.list_attachments(note_id).unwrap_or_default() {
+        if !keep.contains(&att.id) {
+            // rustick-core/src/store.rs NoteStore::remove_attachment
+            let _ = store.remove_attachment(att.id);
+        }
+    }
+}
+
+pub(crate) fn note_body_history_key(note_id: Uuid, scope: &'static str) -> Id {
+    Id::new(("note-body-history", scope, note_id))
+}
+
+fn start_image_pick(ctx: &egui::Context, state: &mut StickyUiState) {
+    if state.image_pick_rx.is_some() {
+        return;
+    }
+    let (tx, rx) = mpsc::channel();
+    state.image_pick_rx = Some(rx);
+    // 对话框会堵住调用线程。放在后台，Wayland 事件循环才能继续转。
+    std::thread::spawn(move || {
+        let path = rfd::FileDialog::new()
+            .set_title(tr("插入图片", "Insert Image"))
+            .add_filter(tr("图片", "Images"), &["png", "jpg", "jpeg", "gif", "webp"])
+            .pick_file();
+        let _ = tx.send(path);
+    });
+    ctx.request_repaint_after(Duration::from_millis(50));
+}
+
 fn poll_picked_image(ctx: &egui::Context, store: &SqliteStore, state: &mut StickyUiState) {
     let Some(rx) = state.image_pick_rx.as_ref() else {
         return;
@@ -1358,12 +1451,24 @@ fn show_note_body(
         ctx.request_repaint_after(Duration::from_millis(50));
     }
 
+    let history_key = note_body_history_key(state.note.id, "sticky");
+    // rustick-app/src/format_bar.rs observe_note_body
+    crate::format_bar::observe_note_body(ctx, history_key, &state.note.body);
+    if !state.note.readonly && !state.title_editing {
+        // rustick-app/src/format_bar.rs apply_note_body_history_shortcuts
+        if crate::format_bar::apply_note_body_history_shortcuts(ui, history_key, &mut state.note.body)
+        {
+            mark_dirty(state);
+        }
+    }
+
     let attachments = store.list_attachments(state.note.id).unwrap_or_default();
     let mut parts = parse_body_parts(&state.note.body);
     let mut body_changed = false;
     let mut delete_id = None;
     let only_text = parts.len() == 1;
     let body_h = ui.available_height().max(72.0);
+    let mut live_selection = None;
 
     egui::ScrollArea::vertical()
         .id_salt(("sticky-body", state.note.id))
@@ -1378,37 +1483,35 @@ fn show_note_body(
                             BodyPart::Image { .. } => String::new(),
                         };
                         let edit_id = Id::new(("sticky-text", state.note.id, index));
-                        let rows = if only_text {
-                            8
+                        let visible_lines = crate::md::visible_text(&text).lines().count().max(1);
+                        let rows = if only_text { 8 } else { visible_lines };
+                        let min_size = if only_text {
+                            Some(Vec2::new(ui.available_width(), body_h))
                         } else {
-                            text.lines().count().max(1)
+                            None
                         };
-                        let mut edit = egui::TextEdit::multiline(&mut text)
-                            .id(edit_id)
-                            .frame(false)
-                            .text_color(ink)
-                            .font(crate::theme::note_text())
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(rows)
-                            .interactive(!state.note.readonly)
-                            .margin(Margin::symmetric(16, 8));
-                        if only_text {
-                            edit = edit.min_size(Vec2::new(ui.available_width(), body_h));
-                        }
-                        // rustick-app/src/theme.rs layout_note
-                        let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
-                            crate::theme::layout_note(ui, text, wrap_width, ink)
-                        };
-                        let resp = ui.add(edit.layouter(&mut layouter));
-                        if resp.changed() {
+                        // rustick-app/src/format_bar.rs show_markdown_editor
+                        let out = crate::format_bar::show_markdown_editor(
+                            ui,
+                            edit_id,
+                            index,
+                            &mut text,
+                            ink,
+                            rows,
+                            min_size,
+                            None,
+                            !state.note.readonly,
+                            Margin::symmetric(16, 8),
+                        );
+                        if out.changed {
                             parts[index] = BodyPart::Text(text.clone());
                             body_changed = true;
                         }
-                        if resp.has_focus() {
-                            let local = egui::TextEdit::load_state(ctx, resp.id)
-                                .and_then(|edit_state| edit_state.cursor.char_range())
-                                .map(|range| range.primary.index)
-                                .unwrap_or(text.chars().count());
+                        if let Some(selection) = out.selection {
+                            live_selection = Some(selection);
+                        }
+                        if out.focused {
+                            let local = crate::md::visible_to_source_char(&text, out.visible_cursor);
                             let mut cursor = 0;
                             for part in parts.iter().take(index) {
                                 cursor += match part {
@@ -1419,7 +1522,7 @@ fn show_note_body(
                             state.body_cursor = cursor + local;
                             if !state.note.readonly
                                 && index > 0
-                                && local == 0
+                                && out.visible_cursor == 0
                                 && ui.input(|input| input.key_pressed(egui::Key::Backspace))
                             {
                                 if let BodyPart::Image { id, .. } = parts[index - 1] {
@@ -1458,8 +1561,8 @@ fn show_note_body(
                                         egui::Image::new(egui::load::SizedTexture::from_handle(
                                             &tex,
                                         ))
-                                        .max_width(thumbnail_max_size(ui.available_width() - 44.0).x)
-                                        .max_height(thumbnail_max_size(ui.available_width() - 44.0).y)
+                                        .max_width(thumbnail_max_size(ui.available_width() - 16.0).x)
+                                        .max_height(thumbnail_max_size(ui.available_width() - 16.0).y)
                                         .corner_radius(CornerRadius::same(8))
                                         .sense(Sense::click()),
                                     )
@@ -1476,18 +1579,6 @@ fn show_note_body(
                             } else {
                                 ui.label(RichText::new(tr("正在载入图片", "Loading image")).color(ink).size(13.0));
                             }
-                            if !state.note.readonly
-                                && ui
-                                    .add_sized(
-                                        Vec2::splat(28.0),
-                                        egui::Button::new(RichText::new("×").size(18.0).color(ink))
-                                            .frame(false),
-                                    )
-                                    .on_hover_text(tr("删除图片", "Remove image"))
-                                    .clicked()
-                            {
-                                delete_id = Some(id);
-                            }
                         });
                     }
                 }
@@ -1502,9 +1593,32 @@ fn show_note_body(
         state.note.body = parts_to_body(&parts);
         mark_dirty(state);
     }
+    if !state.note.readonly {
+        if let Some(saved) = live_selection
+            .clone()
+            .or_else(|| state.format_bar.saved.clone())
+        {
+            if let Some(BodyPart::Text(text)) = parts.get_mut(saved.part_index) {
+                let card = menu_card(state.note.color);
+                // rustick-app/src/format_bar.rs show_format_bar
+                if crate::format_bar::show_format_bar(
+                    ui,
+                    ctx,
+                    &mut state.format_bar,
+                    text,
+                    ink,
+                    card,
+                    live_selection,
+                ) {
+                    state.note.body = parts_to_body(&parts);
+                    mark_dirty(state);
+                }
+            }
+        } else {
+            state.format_bar.saved = None;
+        }
+    }
     if let Some(id) = delete_id {
-        let _ = store.remove_attachment(id);
-        state.textures.remove(&id);
         state.image_loads.remove(&id);
         state.image_failed.remove(&id);
         if state.preview.image == Some(id) {
@@ -1512,6 +1626,13 @@ fn show_note_body(
         }
         remove_image_markdown(&mut state.note.body, id);
         mark_dirty(state);
+    }
+    if !state.note.readonly {
+        // rustick-app/src/format_bar.rs observe_note_body
+        crate::format_bar::observe_note_body(ctx, history_key, &state.note.body);
+        // rustick-app/src/format_bar.rs note_body_history_texts
+        let history_bodies = crate::format_bar::note_body_history_texts(ctx, history_key);
+        remove_forgotten_attachments(store, state.note.id, &state.note.body, &history_bodies);
     }
 }
 

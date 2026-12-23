@@ -8,7 +8,7 @@ use egui::{
     ViewportId,
 };
 use rustick_core::{
-    AppSettings, Note, NoteStore, MAX_FONT_SIZE, MAX_LINE_HEIGHT, MIN_FONT_SIZE, MIN_LINE_HEIGHT,
+    AppSettings, Note, NoteColor, NoteStore, MAX_FONT_SIZE, MAX_LINE_HEIGHT, MIN_FONT_SIZE, MIN_LINE_HEIGHT,
 };
 use rustick_store::SqliteStore;
 use uuid::Uuid;
@@ -16,8 +16,8 @@ use uuid::Uuid;
 use crate::app::AppAction;
 use crate::i18n::tr;
 use crate::sticky::{
-    decode_preview, ink_on, paper_rgb, parse_body_parts, parts_to_body, remove_image_markdown,
-    thumbnail_max_size, BodyPart, ImagePreview,
+    decode_preview, ink_on, note_body_history_key, paper_rgb, parse_body_parts, parts_to_body,
+    remove_forgotten_attachments, remove_image_markdown, thumbnail_max_size, BodyPart, ImagePreview,
 };
 use crate::theme::{self, palette, ACCENT, MENU_BAR_H, ON_ACCENT, TITLEBAR_H};
 
@@ -60,10 +60,13 @@ pub struct ManagerState {
     note_rows: Vec<(Rect, Uuid, String)>,
     new_group_for: Option<Uuid>,
     new_group_name: String,
+    trash_open: bool,
+    purge_confirm: Option<Uuid>,
     textures: HashMap<Uuid, egui::TextureHandle>,
     image_loads: HashMap<Uuid, mpsc::Receiver<Option<egui::ColorImage>>>,
     image_failed: HashSet<Uuid>,
     pub preview: ImagePreview,
+    format_bar: crate::format_bar::FormatBarState,
 }
 
 impl ManagerState {
@@ -91,10 +94,13 @@ impl ManagerState {
             note_rows: Vec::new(),
             new_group_for: None,
             new_group_name: String::new(),
+            trash_open: false,
+            purge_confirm: None,
             textures: HashMap::new(),
             image_loads: HashMap::new(),
             image_failed: HashSet::new(),
             preview: ImagePreview::new(),
+            format_bar: crate::format_bar::FormatBarState::new(),
         }
     }
 
@@ -147,6 +153,86 @@ fn new_note_button(ui: &mut egui::Ui) -> egui::Response {
         stroke,
     ));
     resp.on_hover_text(tr("新建便签", "New Note"))
+}
+
+/// 「回收站」图标按钮：空的时候是空桶，有已删便签时桶口露出纸团。
+fn trash_button(ui: &mut egui::Ui, count: usize) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+    let mut color = palette().muted;
+    if resp.hovered() {
+        let fill = if resp.is_pointer_button_down_on() {
+            palette().border
+        } else {
+            palette().hover
+        };
+        ui.painter().rect_filled(rect, 8.0, fill);
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        color = palette().accent_deep;
+    }
+    // 敞口的立体桶，按 24 格坐标绘制：桶身 → 桶口 → 纸团（有已删便签时）→ 桶口前沿。
+    let stroke = Stroke::new(1.3_f32, color);
+    let at = |x: f32, y: f32| rect.center() + Vec2::new(x - 12.0, y - 12.0);
+    // 椭圆上从 `from` 到 `to`（单位：半圈）的一段弧，0 在右侧，0.5 在最下方。
+    let arc = |cy: f32, rx: f32, ry: f32, from: f32, to: f32| -> Vec<Pos2> {
+        (0..=24)
+            .map(|step| {
+                let angle = (from + (to - from) * step as f32 / 24.0) * std::f32::consts::PI;
+                at(12.0 + rx * angle.cos(), cy + ry * angle.sin())
+            })
+            .collect()
+    };
+    let (rim_y, rim_rx, rim_ry) = (8.5, 7.6, 2.3);
+    let painter = ui.painter();
+    let mut body = vec![at(12.0 - rim_rx, rim_y), at(12.0 + rim_rx, rim_y)];
+    body.extend(arc(20.6, 5.7, 1.7, 0.0, 1.0));
+    painter.add(Shape::convex_polygon(
+        body,
+        palette().bg.lerp_to_gamma(color, 0.2),
+        stroke,
+    ));
+    for (top, bottom) in [(8.6, 9.2), (12.0, 12.0), (15.4, 14.8)] {
+        painter.line_segment(
+            [at(top, 13.0), at(bottom, 19.4)],
+            Stroke::new(1.0_f32, color.gamma_multiply(0.6)),
+        );
+    }
+    let mut rim = arc(rim_y, rim_rx, rim_ry, 0.0, 2.0);
+    rim.pop();
+    painter.add(Shape::convex_polygon(
+        rim,
+        palette().bg.lerp_to_gamma(color, 0.45),
+        stroke,
+    ));
+    if count > 0 {
+        // 纸是浅色的，两种主题都用固定的深色描边。
+        let edge = Stroke::new(0.9_f32, Color32::from_rgb(0x78, 0x71, 0x64));
+        let white = Color32::from_rgb(0xFF, 0xFE, 0xFB);
+        let (r, g, b) = paper_rgb(NoteColor::Yellow);
+        let sheets: [(&[(f32, f32)], Color32); 3] = [
+            (&[(9.2, 3.4), (11.8, 1.6), (14.4, 2.9), (14.8, 8.0), (9.4, 8.0)], white),
+            (
+                &[(5.9, 5.6), (8.4, 3.9), (11.2, 5.2), (11.6, 9.6), (8.2, 9.6), (6.0, 8.2)],
+                white,
+            ),
+            (
+                &[(12.2, 4.6), (15.6, 3.0), (18.2, 5.4), (17.8, 8.6), (15.4, 9.8), (12.4, 9.8)],
+                Color32::from_rgb(r, g, b),
+            ),
+        ];
+        for (points, fill) in sheets {
+            let points = points.iter().map(|&(x, y)| at(x, y)).collect();
+            painter.add(Shape::convex_polygon(points, fill, edge));
+        }
+        // 纸团上的折痕。
+        for crease in [
+            [(8.4, 3.9), (8.8, 6.5), (6.0, 8.2)],
+            [(15.6, 3.0), (14.9, 6.3), (18.2, 5.4)],
+        ] {
+            painter.add(Shape::line(crease.map(|(x, y)| at(x, y)).to_vec(), edge));
+        }
+        painter.add(Shape::line(arc(rim_y, rim_rx, rim_ry, 0.0, 1.0), stroke));
+    }
+    resp.on_hover_text(format!("{} ({count})", tr("回收站", "Trash")))
 }
 
 pub fn show_manager(
@@ -222,11 +308,14 @@ pub fn show_manager(
             });
     }
 
+    // rustick-core/src/store.rs NoteStore::list_deleted_notes
+    let deleted = store.list_deleted_notes().unwrap_or_default();
+    let viewing: &[Note] = if state.trash_open { &deleted } else { notes };
     let selected_id = state
         .selected
-        .filter(|id| notes.iter().any(|n| n.id == *id))
-        .or_else(|| notes.first().map(|n| n.id));
-    let dragging = state.dragging.is_some();
+        .filter(|id| viewing.iter().any(|n| n.id == *id))
+        .or_else(|| viewing.first().map(|n| n.id));
+    let dragging = state.dragging.is_some() && !state.trash_open;
 
     // 左侧栏：搜索 / 新建 + 分组便签列表 + 底部拖拽新建分组区。
     let sidebar = egui::SidePanel::left("manager-sidebar")
@@ -245,44 +334,101 @@ pub fn show_manager(
         .show_inside(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if new_note_button(ui).clicked() {
+                    if !state.trash_open && new_note_button(ui).clicked() {
                         actions.push(AppAction::NewNote);
+                    }
+                    if state.trash_open
+                        && ui
+                            .button(tr("返回", "Back"))
+                            .on_hover_text(tr("返回便签列表", "Back to notes"))
+                            .clicked()
+                    {
+                        state.trash_open = false;
+                        state.selected = notes.first().map(|n| n.id);
+                        state.purge_confirm = None;
                     }
                     ui.add(
                         egui::TextEdit::singleline(&mut state.search)
+                            .id(egui::Id::new("manager-search"))
                             .hint_text(tr("🔍 搜索", "🔍 Search"))
                             .margin(Margin::symmetric(10, 7))
                             .desired_width(ui.available_width()),
                     );
                 });
             });
+            let count = viewing.len();
             ui.label(
-                RichText::new(format!(
-                    "{} {}",
-                    notes.len(),
-                    tr("张便签", if notes.len() == 1 { "note" } else { "notes" })
-                ))
-                    .color(palette().muted)
-                    .size(12.0),
+                RichText::new(if state.trash_open {
+                    format!(
+                        "{} {}",
+                        count,
+                        tr("张已删除", if count == 1 { "deleted note" } else { "deleted notes" })
+                    )
+                } else {
+                    format!(
+                        "{} {}",
+                        count,
+                        tr("张便签", if count == 1 { "note" } else { "notes" })
+                    )
+                })
+                .color(palette().muted)
+                .size(12.0),
             );
 
-            // 分组列表：默认分组在前，其余按名称排序。空分组来自 groups 表，不随便签删光而消失。
-            let mut names = groups.to_vec();
-            for note in notes {
-                if !note.group_name.is_empty() && !names.iter().any(|name| name == &note.group_name)
-                {
-                    names.push(note.group_name.clone());
-                }
-            }
-            names.sort_by_key(|n| n.to_lowercase());
-            names.dedup();
             let q = state.search.to_lowercase();
-
-            let list_h = (ui.available_height() - 62.0).max(100.0);
+            let extra_h = if state.trash_open { 8.0 } else { 62.0 };
+            let list_h = (ui.available_height() - extra_h).max(100.0);
             let scroll = egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .max_height(list_h)
                 .show(ui, |ui| {
+                    if state.trash_open {
+                        let mut matched: Vec<&Note> = deleted
+                            .iter()
+                            .filter(|n| {
+                                q.is_empty()
+                                    || format!("{} {}", n.title, n.body)
+                                        .to_lowercase()
+                                        .contains(&q)
+                            })
+                            .collect();
+                        if deleted.is_empty() {
+                            ui.add_space(48.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new(tr("回收站是空的", "Trash is empty"))
+                                        .font(theme::bold(16.0)),
+                                );
+                            });
+                            return;
+                        }
+                        if matched.is_empty() {
+                            ui.add_space(24.0);
+                            ui.label(
+                                RichText::new(tr("没有匹配的便签", "No matching notes"))
+                                    .color(palette().muted),
+                            );
+                            return;
+                        }
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for note in matched.drain(..) {
+                            note_card(ui, note, selected_id == Some(note.id), state, actions);
+                        }
+                        return;
+                    }
+
+                    // 分组列表：默认分组在前，其余按名称排序。空分组来自 groups 表，不随便签删光而消失。
+                    let mut names = groups.to_vec();
+                    for note in notes {
+                        if !note.group_name.is_empty()
+                            && !names.iter().any(|name| name == &note.group_name)
+                        {
+                            names.push(note.group_name.clone());
+                        }
+                    }
+                    names.sort_by_key(|n| n.to_lowercase());
+                    names.dedup();
+
                     if notes.is_empty() && names.is_empty() {
                         ui.add_space(48.0);
                         ui.vertical_centered(|ui| {
@@ -316,45 +462,59 @@ pub fn show_manager(
                     }
                 });
 
-            // 底部：拖到此处新建分组
-            let (zone, _) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 46.0), Sense::hover());
-            let (zone_line, zone_text) = if dragging {
-                (palette().accent_deep, palette().accent_deep)
-            } else {
-                (palette().border, palette().muted)
-            };
-            let corners = [
-                zone.left_top(),
-                zone.right_top(),
-                zone.right_bottom(),
-                zone.left_bottom(),
-                zone.left_top(),
-            ];
-            ui.painter().extend(Shape::dashed_line(
-                &corners,
-                Stroke::new(1.2_f32, zone_line),
-                6.0,
-                4.0,
-            ));
-            ui.painter().text(
-                zone.center(),
-                Align2::CENTER_CENTER,
-                if dragging {
-                    tr("松开鼠标，新建分组", "Release to create a group")
+            if !state.trash_open {
+                // 底部一行：左边拖到此处新建分组，右边回收站图标
+                let zone = ui
+                    .horizontal(|ui| {
+                        let zone_w = ui.available_width() - 32.0 - ui.spacing().item_spacing.x;
+                        let (zone, _) =
+                            ui.allocate_exact_size(Vec2::new(zone_w, 46.0), Sense::hover());
+                        if trash_button(ui, deleted.len()).clicked() {
+                            state.trash_open = true;
+                            state.dragging = None;
+                            state.selected = deleted.first().map(|n| n.id);
+                            state.edit_note = None;
+                        }
+                        zone
+                    })
+                    .inner;
+                let (zone_line, zone_text) = if dragging {
+                    (palette().accent_deep, palette().accent_deep)
                 } else {
-                    tr("拖动便签到这里，新建分组", "Drag a note here to create a group")
-                },
-                egui::FontId::proportional(12.5),
-                zone_text,
-            );
-            state.drop_targets.push((zone, DropTarget::NewGroup));
+                    (palette().border, palette().muted)
+                };
+                let corners = [
+                    zone.left_top(),
+                    zone.right_top(),
+                    zone.right_bottom(),
+                    zone.left_bottom(),
+                    zone.left_top(),
+                ];
+                ui.painter().extend(Shape::dashed_line(
+                    &corners,
+                    Stroke::new(1.2_f32, zone_line),
+                    6.0,
+                    4.0,
+                ));
+                ui.painter().text(
+                    zone.center(),
+                    Align2::CENTER_CENTER,
+                    if dragging {
+                        tr("松开鼠标，新建分组", "Release to create a group")
+                    } else {
+                        tr("拖动便签到这里，新建分组", "Drag here to create a group")
+                    },
+                    egui::FontId::proportional(12.5),
+                    zone_text,
+                );
+                state.drop_targets.push((zone, DropTarget::NewGroup));
+            }
             scroll.inner_rect
         });
     let viewport = sidebar.inner;
 
     // 右侧：选中便签的预览，底色跟随便签颜色。
-    let selected = selected_id.and_then(|id| notes.iter().find(|n| n.id == id));
+    let selected = selected_id.and_then(|id| viewing.iter().find(|n| n.id == id));
     let pane_fill = selected.map_or(ui.visuals().panel_fill, |n| {
         // 编辑区只带一点便签色，大面积铺满会和侧栏冲突。
         let (r, g, b) = paper_rgb(n.color);
@@ -375,6 +535,7 @@ pub fn show_manager(
         .show_inside(ui, |ui| show_preview(ui, selected, store, state, actions));
 
     // 拖动：跟随指针的提示 + 目标高亮 + 松开后落位
+    if !state.trash_open {
     if let Some(id) = state.dragging {
         ctx.set_cursor_icon(CursorIcon::Grabbing);
         let pos = ctx.input(|i| i.pointer.latest_pos());
@@ -470,7 +631,29 @@ pub fn show_manager(
             state.dragging = None;
         }
     }
+    }
 
+    // 彻底删除确认框
+    if let Some(id) = state.purge_confirm {
+        let title = deleted
+            .iter()
+            .chain(notes.iter())
+            .find(|n| n.id == id)
+            .map(note_title)
+            .unwrap_or_default();
+        let (mut confirm, mut cancel) = (false, false);
+        show_purge_dialog(&ctx, &title, &mut confirm, &mut cancel);
+        cancel |= ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if confirm {
+            actions.push(AppAction::PurgeNote(id));
+            state.purge_confirm = None;
+            if state.selected == Some(id) {
+                state.selected = None;
+            }
+        } else if cancel {
+            state.purge_confirm = None;
+        }
+    }
     // 新建分组对话框（拖到底部区域松手后弹出）
     if let Some(id) = state.new_group_for {
         let title = notes
@@ -489,6 +672,73 @@ pub fn show_manager(
             state.new_group_for = None;
         }
     }
+}
+
+fn show_purge_dialog(
+    ctx: &egui::Context,
+    note_title: &str,
+    confirm: &mut bool,
+    cancel: &mut bool,
+) {
+    let screen = ctx.screen_rect();
+    let _dim = egui::Area::new(egui::Id::new("purge-note-dim"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter()
+                .rect_filled(rect, 0.0, Color32::from_black_alpha(70));
+            resp
+        });
+
+    let visuals = ctx.style().visuals.clone();
+    egui::Area::new(egui::Id::new("purge-note-card"))
+        .order(egui::Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(visuals.window_fill)
+                .stroke(Stroke::new(1.0_f32, palette().border))
+                .corner_radius(CornerRadius::same(16))
+                .shadow(egui::Shadow {
+                    offset: [0, 12],
+                    blur: 28,
+                    spread: 0,
+                    color: Color32::from_black_alpha(48),
+                })
+                .inner_margin(Margin::same(20))
+                .show(ui, |ui| {
+                    ui.set_width(300.0);
+                    ui.label(RichText::new(tr("彻底删除", "Delete permanently")).font(theme::bold(17.0)));
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(
+                            tr("「{}」删除后无法恢复。", "“{}” cannot be restored after this.")
+                                .replace("{}", note_title),
+                        )
+                        .color(palette().muted)
+                        .size(13.0),
+                    );
+                    ui.add_space(14.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let purge = egui::Button::new(
+                            RichText::new(tr("彻底删除", "Delete permanently")).color(ON_ACCENT),
+                        )
+                        .fill(palette().danger)
+                        .stroke(Stroke::NONE)
+                        .min_size(Vec2::new(96.0, 34.0));
+                        if ui.add(purge).clicked() {
+                            *confirm = true;
+                        }
+                        if ui
+                            .add(egui::Button::new(tr("取消", "Cancel")).min_size(Vec2::new(76.0, 34.0)))
+                            .clicked()
+                        {
+                            *cancel = true;
+                        }
+                    });
+                });
+        });
 }
 
 fn show_new_group_dialog(
@@ -794,10 +1044,12 @@ fn note_card(
 ) {
     let (r, g, b) = paper_rgb(note.color);
     let paper = Color32::from_rgb(r, g, b);
-    let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), 54.0),
-        Sense::click_and_drag(),
-    );
+    let sense = if state.trash_open {
+        Sense::click()
+    } else {
+        Sense::click_and_drag()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), sense);
     state
         .note_rows
         .push((rect, note.id, note.group_name.clone()));
@@ -882,7 +1134,7 @@ fn note_card(
     );
 
     let mut action_hovered = false;
-    if on_row {
+    if on_row && !state.trash_open {
         let pop_rect = Rect::from_center_size(
             Pos2::new(row.right() - 18.0, row.center().y),
             Vec2::splat(26.0),
@@ -942,6 +1194,20 @@ fn note_card(
         // 菜单默认按上次宽度折行，文案变长时会断成两行。
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         state.selected = Some(note.id);
+        if state.trash_open {
+            if ui.button(tr("恢复", "Restore")).clicked() {
+                actions.push(AppAction::RestoreNote(note.id));
+                ui.close_menu();
+            }
+            if ui
+                .button(RichText::new(tr("彻底删除", "Delete permanently")).color(palette().danger))
+                .clicked()
+            {
+                state.purge_confirm = Some(note.id);
+                ui.close_menu();
+            }
+            return;
+        }
         let readonly_label = if note.readonly {
             tr("取消只读", "Allow editing")
         } else {
@@ -961,13 +1227,17 @@ fn note_card(
     });
 
     if resp.hovered() && state.dragging.is_none() && !action_hovered {
-        ui.ctx().set_cursor_icon(CursorIcon::Grab);
+        ui.ctx().set_cursor_icon(if state.trash_open {
+            CursorIcon::PointingHand
+        } else {
+            CursorIcon::Grab
+        });
     }
     if !action_hovered {
         if resp.clicked() || resp.secondary_clicked() || resp.drag_started() {
             state.selected = Some(note.id);
         }
-        if resp.drag_started() {
+        if !state.trash_open && resp.drag_started() {
             state.dragging = Some(note.id);
         }
     }
@@ -985,16 +1255,23 @@ fn show_preview(
         state.edit_note = None;
         ui.add_space(80.0);
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new(tr("没有可预览的便签", "No note to preview")).size(15.0).color(palette().muted));
+            let empty = if state.trash_open {
+                tr("回收站是空的", "Trash is empty")
+            } else {
+                tr("没有可预览的便签", "No note to preview")
+            };
+            ui.label(RichText::new(empty).size(15.0).color(palette().muted));
         });
         return;
     };
+    let locked = note.readonly || state.trash_open;
     if state.edit_note != Some(note.id) {
         state.edit_note = Some(note.id);
         state.edit_title.clone_from(&note.title);
         state.edit_body.clone_from(&note.body);
         state.title_origin.clone_from(&note.title);
         state.preview.close();
+        state.format_bar.saved = None;
     }
     if state.preview.image.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         state.preview.close();
@@ -1016,7 +1293,7 @@ fn show_preview(
             .margin(Margin::symmetric(0, 2))
             .text_color(ink)
             .frame(false)
-            .interactive(!note.readonly)
+            .interactive(!locked)
             .desired_width(ui.available_width()),
     );
     if title.gained_focus() {
@@ -1027,7 +1304,7 @@ fn show_preview(
     if title_esc {
         state.edit_title.clone_from(&state.title_origin);
         title.surrender_focus();
-    } else if !note.readonly && (title.lost_focus() || title_enter) && state.edit_title != note.title {
+    } else if !locked && (title.lost_focus() || title_enter) && state.edit_title != note.title {
         actions.push(AppAction::SetNoteText(
             note.id,
             state.edit_title.clone(),
@@ -1055,6 +1332,30 @@ fn show_preview(
                     .size(12.0)
                     .color(weak),
             );
+        }
+        if state.trash_open {
+            if let Some(deleted_at) = note.deleted_at {
+                ui.label(
+                    RichText::new(format!(
+                        "{} {}",
+                        tr("删除于", "Deleted"),
+                        deleted_at
+                            .with_timezone(&chrono::Local)
+                            .format("%Y-%m-%d %H:%M")
+                    ))
+                    .size(12.0)
+                    .color(weak),
+                );
+            }
+            if ui.button(tr("恢复", "Restore")).clicked() {
+                actions.push(AppAction::RestoreNote(note.id));
+            }
+            if ui
+                .button(RichText::new(tr("彻底删除", "Delete permanently")).color(palette().danger))
+                .clicked()
+            {
+                state.purge_confirm = Some(note.id);
+            }
         }
     });
     ui.add_space(8.0);
@@ -1085,11 +1386,28 @@ fn show_preview(
         ctx.request_repaint_after(Duration::from_millis(50));
     }
 
+    let history_key = note_body_history_key(note.id, "manager");
+    // rustick-app/src/format_bar.rs observe_note_body
+    crate::format_bar::observe_note_body(&ctx, history_key, &state.edit_body);
+    let search_focused = ui.memory(|mem| mem.has_focus(egui::Id::new("manager-search")));
+    if !locked && !title.has_focus() && !search_focused {
+        // rustick-app/src/format_bar.rs apply_note_body_history_shortcuts
+        if crate::format_bar::apply_note_body_history_shortcuts(
+            ui,
+            history_key,
+            &mut state.edit_body,
+        ) {
+            changed = true;
+            focused = true;
+        }
+    }
+
     let attachments = store.list_attachments(note.id).unwrap_or_default();
     let mut parts = parse_body_parts(&state.edit_body);
     let only_text = parts.len() == 1;
     let mut delete_id = None;
     let edit_h = ui.available_height().max(80.0);
+    let mut live_selection = None;
     egui::ScrollArea::vertical()
         .id_salt(("manager-body", note.id))
         .auto_shrink([false, false])
@@ -1102,43 +1420,43 @@ fn show_preview(
                             BodyPart::Text(text) => text.clone(),
                             BodyPart::Image { .. } => String::new(),
                         };
-                        let rows = if only_text {
-                            8
+                        let visible_lines = crate::md::visible_text(&text).lines().count().max(1);
+                        let rows = if only_text { 8 } else { visible_lines };
+                        let min_size = if only_text {
+                            Some(Vec2::new(ui.available_width(), edit_h))
                         } else {
-                            text.lines().count().max(1)
+                            None
                         };
-                        let mut edit = egui::TextEdit::multiline(&mut text)
-                            .id(egui::Id::new(("manager-text", note.id, index)))
-                            .frame(false)
-                            .text_color(ink)
-                            .font(theme::note_text())
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(rows)
-                            .interactive(!note.readonly)
-                            .margin(Margin::symmetric(0, 4));
-                        if only_text {
-                            edit = edit
-                                .hint_text(RichText::new(tr("写点什么", "Write something")).color(weak))
-                                .min_size(Vec2::new(ui.available_width(), edit_h));
-                        }
-                        // rustick-app/src/theme.rs layout_note
-                        let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
-                            theme::layout_note(ui, text, wrap_width, ink)
+                        let hint = if only_text {
+                            Some(tr("写点什么", "Write something"))
+                        } else {
+                            None
                         };
-                        let resp = ui.add(edit.layouter(&mut layouter));
-                        if resp.changed() {
+                        // rustick-app/src/format_bar.rs show_markdown_editor
+                        let out = crate::format_bar::show_markdown_editor(
+                            ui,
+                            egui::Id::new(("manager-text", note.id, index)),
+                            index,
+                            &mut text,
+                            ink,
+                            rows,
+                            min_size,
+                            hint,
+                            !locked,
+                            Margin::symmetric(0, 4),
+                        );
+                        if out.changed {
                             parts[index] = BodyPart::Text(text.clone());
                             changed = true;
                         }
-                        if resp.has_focus() {
+                        if let Some(selection) = out.selection {
+                            live_selection = Some(selection);
+                        }
+                        if out.focused {
                             focused = true;
-                            let local = egui::TextEdit::load_state(ui.ctx(), resp.id)
-                                .and_then(|edit_state| edit_state.cursor.char_range())
-                                .map(|range| range.primary.index)
-                                .unwrap_or(text.chars().count());
-                            if !note.readonly
+                            if !locked
                                 && index > 0
-                                && local == 0
+                                && out.visible_cursor == 0
                                 && ui.input(|input| input.key_pressed(egui::Key::Backspace))
                             {
                                 if let BodyPart::Image { id, .. } = parts[index - 1] {
@@ -1175,8 +1493,8 @@ fn show_preview(
                                         egui::Image::new(egui::load::SizedTexture::from_handle(
                                             &tex,
                                         ))
-                                        .max_width(thumbnail_max_size(ui.available_width() - 36.0).x)
-                                        .max_height(thumbnail_max_size(ui.available_width() - 36.0).y)
+                                        .max_width(thumbnail_max_size(ui.available_width()).x)
+                                        .max_height(thumbnail_max_size(ui.available_width()).y)
                                         .corner_radius(CornerRadius::same(8))
                                         .sense(Sense::click()),
                                     )
@@ -1193,31 +1511,17 @@ fn show_preview(
                             } else {
                                 ui.label(RichText::new(tr("正在载入图片", "Loading image")).color(ink).size(13.0));
                             }
-                            if !note.readonly
-                                && ui
-                                    .add_sized(
-                                        Vec2::splat(28.0),
-                                        egui::Button::new(RichText::new("×").size(18.0).color(ink))
-                                            .frame(false),
-                                    )
-                                    .on_hover_text(tr("删除图片", "Remove image"))
-                                    .clicked()
-                            {
-                                delete_id = Some(id);
-                            }
                         });
                     }
                 }
             }
         });
 
-    if note.readonly {
+    if locked {
         delete_id = None;
         changed = false;
     }
     if let Some(id) = delete_id {
-        let _ = store.remove_attachment(id);
-        state.textures.remove(&id);
         state.image_loads.remove(&id);
         state.image_failed.remove(&id);
         if state.preview.image == Some(id) {
@@ -1227,6 +1531,43 @@ fn show_preview(
         changed = true;
     } else if changed {
         state.edit_body = parts_to_body(&parts);
+    }
+    if !locked {
+        if let Some(saved) = live_selection
+            .clone()
+            .or_else(|| state.format_bar.saved.clone())
+        {
+            if let Some(BodyPart::Text(text)) = parts.get_mut(saved.part_index) {
+                let card = if ui.visuals().dark_mode {
+                    palette().surface
+                } else {
+                    let (r, g, b) = paper_rgb(note.color);
+                    Color32::from_rgb(
+                        ((r as u16 + 255) / 2) as u8,
+                        ((g as u16 + 255) / 2) as u8,
+                        ((b as u16 + 250) / 2) as u8,
+                    )
+                };
+                // rustick-app/src/format_bar.rs show_format_bar
+                if crate::format_bar::show_format_bar(
+                    ui,
+                    &ctx,
+                    &mut state.format_bar,
+                    text,
+                    ink,
+                    card,
+                    live_selection,
+                ) {
+                    state.edit_body = parts_to_body(&parts);
+                    changed = true;
+                    focused = true;
+                } else if state.format_bar.saved.is_some() {
+                    focused = true;
+                }
+            }
+        } else {
+            state.format_bar.saved = None;
+        }
     }
     if changed {
         actions.push(AppAction::SetNoteText(
@@ -1241,6 +1582,13 @@ fn show_preview(
         if state.edit_body != note.body {
             state.edit_body.clone_from(&note.body);
         }
+    }
+    if !locked {
+        // rustick-app/src/format_bar.rs observe_note_body
+        crate::format_bar::observe_note_body(&ctx, history_key, &state.edit_body);
+        // rustick-app/src/format_bar.rs note_body_history_texts
+        let history_bodies = crate::format_bar::note_body_history_texts(&ctx, history_key);
+        remove_forgotten_attachments(store, note.id, &state.edit_body, &history_bodies);
     }
 }
 

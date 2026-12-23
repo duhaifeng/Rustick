@@ -18,9 +18,12 @@ pub enum StoreError {
 
 pub trait NoteStore: Send + Sync {
     fn list_notes(&self) -> Result<Vec<Note>, StoreError>;
+    fn list_deleted_notes(&self) -> Result<Vec<Note>, StoreError>;
     fn get_note(&self, id: Uuid) -> Result<Option<Note>, StoreError>;
     fn upsert_note(&self, note: &Note) -> Result<(), StoreError>;
     fn soft_delete_note(&self, id: Uuid) -> Result<(), StoreError>;
+    fn restore_note(&self, id: Uuid) -> Result<(), StoreError>;
+    fn purge_note(&self, id: Uuid) -> Result<(), StoreError>;
 
     fn list_attachments(&self, note_id: Uuid) -> Result<Vec<Attachment>, StoreError>;
     fn add_attachment(

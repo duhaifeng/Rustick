@@ -106,6 +106,11 @@ impl Note {
         self.deleted_at.is_some()
     }
 
+    pub fn restore(&mut self) {
+        self.deleted_at = None;
+        self.touch();
+    }
+
     pub fn attachment_markdown(attachment_id: Uuid, alt: &str) -> String {
         format!("![{alt}](attachment://{attachment_id})")
     }
@@ -250,6 +255,9 @@ mod tests {
         n.soft_delete();
         assert!(n.is_deleted());
         assert!(n.revision >= 2);
+        n.restore();
+        assert!(!n.is_deleted());
+        assert!(n.revision >= 3);
     }
 
     #[test]

@@ -114,15 +114,73 @@ pub fn note_line_height(font_size: f32) -> f32 {
     font_size * current_line_scale()
 }
 
-/// 按设置中的行距倍数排版便签正文。
+/// 按设置中的行距倍数排版便签正文。`text` 是 Markdown 源，标记不会画出来。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn layout_note(ui: &Ui, text: &str, wrap_width: f32, color: Color32) -> Arc<Galley> {
-    let font_id = note_text().resolve(ui.style());
-    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font_id.clone(), color, wrap_width);
-    let line_height = note_line_height(font_id.size);
-    for section in &mut job.sections {
-        section.format.line_height = Some(line_height);
+    let view = crate::md::parse(text);
+    layout_visible(ui, &view, wrap_width, color)
+}
+
+/// 按已经解析好的可见文字和样式排版。
+pub fn layout_visible(
+    ui: &Ui,
+    view: &crate::md::MdView,
+    wrap_width: f32,
+    color: Color32,
+) -> Arc<Galley> {
+    let base = note_text().resolve(ui.style());
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = wrap_width;
+    job.break_on_newline = true;
+    if view.chars.is_empty() {
+        let mut format = egui::TextFormat::simple(base.clone(), color);
+        format.line_height = Some(note_line_height(base.size));
+        job.append("", 0.0, format);
+    } else {
+        let mut i = 0;
+        while i < view.chars.len() {
+            let style = view.chars[i].style;
+            let mut j = i + 1;
+            while j < view.chars.len() && view.chars[j].style == style {
+                j += 1;
+            }
+            let run: String = view.chars[i..j].iter().map(|c| c.ch).collect();
+            let size = heading_size(base.size, style.heading);
+            let font_id = if style.bold || style.heading > 0 {
+                bold(size)
+            } else {
+                FontId::proportional(size)
+            };
+            let run_color = style
+                .color
+                .map(|rgb| Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+                .unwrap_or(color);
+            let mut format = egui::TextFormat::simple(font_id, run_color);
+            format.italics = style.italic;
+            format.line_height = Some(note_line_height(size));
+            if let Some(rgb) = style.background {
+                format.background = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+            }
+            if style.strike {
+                format.strikethrough = Stroke::new(1.2_f32, run_color);
+            }
+            job.append(&run, 0.0, format);
+            i = j;
+        }
     }
     ui.fonts(|fonts| fonts.layout_job(job))
+}
+
+fn heading_size(base: f32, level: u8) -> f32 {
+    match level {
+        1 => base * 1.55,
+        2 => base * 1.38,
+        3 => base * 1.24,
+        4 => base * 1.14,
+        5 => base * 1.06,
+        6 => base,
+        _ => base,
+    }
 }
 
 /// 内容铺到标题栏下面后，系统不再处理那一条的拖动，由界面自己发起。
@@ -398,7 +456,7 @@ mod tests {
         let _ = ctx.run(egui::RawInput::default(), |_| {});
         for font in [egui::FontId::proportional(14.0), bold(14.0)] {
             assert!(
-                ctx.fonts(|fonts| fonts.has_glyphs(&font, "便签 Rustick 15:41 + × •")),
+                ctx.fonts(|fonts| fonts.has_glyphs(&font, "便签 Rustick 15:41 + × • ☐ ☑")),
                 "missing glyphs in {font:?}"
             );
         }
