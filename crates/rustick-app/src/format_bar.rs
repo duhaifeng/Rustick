@@ -29,6 +29,13 @@ const PRESET_BACKGROUNDS: [[u8; 3]; 7] = [
     [0xDD, 0xD0, 0xEE],
     [0xE8, 0xE2, 0xD6],
 ];
+// 图标字体里的字形，字体见 rustick-app/src/theme.rs icon
+pub(crate) const ICON_BOLD: &str = "\u{E5BE}";
+pub(crate) const ICON_ITALIC: &str = "\u{E5C0}";
+pub(crate) const ICON_STRIKE: &str = "\u{E5C2}";
+pub(crate) const ICON_BULLETS: &str = "\u{E2F2}";
+pub(crate) const ICON_NUMBERS: &str = "\u{E2F6}";
+pub(crate) const ICON_TODO: &str = "\u{EADC}";
 const HEADING_MENU_WIDTH: f32 = 104.0;
 const COLOR_MENU_WIDTH: f32 = 226.0;
 const BACKGROUND_MENU_WIDTH: f32 = 256.0;
@@ -266,51 +273,30 @@ pub fn show_format_bar(
                                 state.picker_hsva = Hsva::from_srgb(PRESET_BACKGROUNDS[0]);
                             }
                         }
-                        if format_button(ui, "B", ink, style.bold, true, false, tr("加粗", "Bold"))
-                            .clicked()
-                        {
+                        let bullets = style.list == md::ListKind::Bullet;
+                        let numbers = matches!(style.list, md::ListKind::Number(_));
+                        let todo = matches!(style.list, md::ListKind::Todo { .. });
+                        if icon_button(ui, ICON_BOLD, ink, style.bold, tr("加粗", "Bold")).clicked() {
                             *source = md::toggle_bold(source, saved.start, saved.end);
                             changed = true;
                         }
-                        if format_button(ui, "I", ink, style.italic, false, true, tr("倾斜", "Italic"))
-                            .clicked()
-                        {
+                        if icon_button(ui, ICON_ITALIC, ink, style.italic, tr("倾斜", "Italic")).clicked() {
                             *source = md::toggle_italic(source, saved.start, saved.end);
                             changed = true;
                         }
-                        if format_button(
-                            ui,
-                            "S",
-                            ink,
-                            style.strike,
-                            false,
-                            false,
-                            tr("删除线", "Strikethrough"),
-                        )
-                        .clicked()
-                        {
+                        if icon_button(ui, ICON_STRIKE, ink, style.strike, tr("删除线", "Strikethrough")).clicked() {
                             *source = md::toggle_strike(source, saved.start, saved.end);
                             changed = true;
                         }
-                        if list_button(ui, ink, false, style.list == md::ListKind::Bullet).clicked()
-                        {
+                        if icon_button(ui, ICON_BULLETS, ink, bullets, tr("无序列表", "Bulleted list")).clicked() {
                             *source = md::toggle_unordered(source, saved.start, saved.end);
                             changed = true;
                         }
-                        if list_button(
-                            ui,
-                            ink,
-                            true,
-                            matches!(style.list, md::ListKind::Number(_)),
-                        )
-                        .clicked()
-                        {
+                        if icon_button(ui, ICON_NUMBERS, ink, numbers, tr("有序列表", "Numbered list")).clicked() {
                             *source = md::toggle_ordered(source, saved.start, saved.end);
                             changed = true;
                         }
-                        if todo_button(ui, ink, matches!(style.list, md::ListKind::Todo { .. }))
-                            .clicked()
-                        {
+                        if icon_button(ui, ICON_TODO, ink, todo, tr("待办列表", "Todo list")).clicked() {
                             *source = md::toggle_todo(source, saved.start, saved.end);
                             changed = true;
                         }
@@ -385,13 +371,11 @@ fn restore_selection(ctx: &egui::Context, saved: &SavedSelection) {
     ctx.memory_mut(|mem| mem.request_focus(saved.edit_id));
 }
 
-fn format_button(
+fn icon_button(
     ui: &mut Ui,
-    label: &str,
+    icon: &str,
     ink: Color32,
     active: bool,
-    bold: bool,
-    _italic: bool,
     tip: &str,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
@@ -405,12 +389,8 @@ fn format_button(
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
-        label,
-        if bold {
-            theme::bold(14.0)
-        } else {
-            FontId::proportional(14.0)
-        },
+        icon,
+        theme::icon(16.0),
         ink,
     );
     resp.on_hover_text(tip)
@@ -456,66 +436,6 @@ fn background_button(ui: &mut Ui, ink: Color32, color: Option<[u8; 3]>) -> egui:
         ink,
     );
     resp.on_hover_text(tr("背景色", "Background"))
-}
-
-fn list_button(ui: &mut Ui, ink: Color32, ordered: bool, active: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
-    if active || resp.hovered() {
-        ui.painter().rect_filled(
-            rect.shrink(1.0),
-            CornerRadius::same(7),
-            Color32::from_black_alpha(if active { 28 } else { 16 }),
-        );
-    }
-    let stroke = Stroke::new(1.4_f32, ink);
-    let left = rect.left() + 7.0;
-    for (i, y) in [9.0, 14.0, 19.0].into_iter().enumerate() {
-        let cy = rect.top() + y;
-        if ordered {
-            ui.painter().text(
-                Pos2::new(left + 1.0, cy),
-                Align2::CENTER_CENTER,
-                format!("{}", i + 1),
-                FontId::proportional(8.0),
-                ink,
-            );
-        } else {
-            ui.painter().circle_filled(Pos2::new(left + 1.0, cy), 1.5, ink);
-        }
-        ui.painter()
-            .line_segment([Pos2::new(left + 6.0, cy), Pos2::new(rect.right() - 7.0, cy)], stroke);
-    }
-    resp.on_hover_text(if ordered {
-        tr("有序列表", "Numbered list")
-    } else {
-        tr("无序列表", "Bulleted list")
-    })
-}
-
-fn todo_button(ui: &mut Ui, ink: Color32, active: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
-    if active || resp.hovered() {
-        ui.painter().rect_filled(
-            rect.shrink(1.0),
-            CornerRadius::same(7),
-            Color32::from_black_alpha(if active { 28 } else { 16 }),
-        );
-    }
-    let stroke = Stroke::new(1.4_f32, ink);
-    let left = rect.left() + 6.5;
-    for y in [9.0, 14.0, 19.0] {
-        let cy = rect.top() + y;
-        let box_rect = Rect::from_center_size(Pos2::new(left + 1.5, cy), Vec2::splat(5.0));
-        ui.painter().rect_stroke(
-            box_rect,
-            CornerRadius::same(1),
-            stroke,
-            egui::StrokeKind::Inside,
-        );
-        ui.painter()
-            .line_segment([Pos2::new(left + 7.0, cy), Pos2::new(rect.right() - 6.5, cy)], stroke);
-    }
-    resp.on_hover_text(tr("待办列表", "Todo list"))
 }
 
 fn heading_button(ui: &mut Ui, label: &str, ink: Color32, active: bool) -> egui::Response {

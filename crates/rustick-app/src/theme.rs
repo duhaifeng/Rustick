@@ -92,6 +92,11 @@ pub fn bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("bold".into()))
 }
 
+/// 工具栏图标字体（Phosphor Bold，MIT 许可见 packaging/phosphor-LICENSE）。
+pub fn icon(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("icons".into()))
+}
+
 /// 便签正文的字体样式，字号跟随设置。
 pub fn note_text() -> TextStyle {
     TextStyle::Name("note".into())
@@ -375,6 +380,13 @@ fn install_fonts(ctx: &egui::Context, font_family: &str) {
     fonts
         .families
         .insert(FontFamily::Name("bold".into()), strong);
+    fonts.font_data.insert(
+        "icons".into(),
+        FontData::from_static(include_bytes!("../../../packaging/phosphor-bold.ttf")).into(),
+    );
+    fonts
+        .families
+        .insert(FontFamily::Name("icons".into()), vec!["icons".into()]);
     ctx.set_fonts(fonts);
 }
 
@@ -447,7 +459,32 @@ pub fn setup(ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
-    use super::{bold, setup, ui_fonts};
+    use super::{bold, icon, setup, ui_fonts};
+
+    #[test]
+    fn toolbar_icons_exist_and_sit_in_the_middle() {
+        use crate::format_bar::{
+            ICON_BOLD, ICON_BULLETS, ICON_ITALIC, ICON_NUMBERS, ICON_STRIKE, ICON_TODO,
+        };
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        for glyph in [
+            ICON_BOLD,
+            ICON_ITALIC,
+            ICON_STRIKE,
+            ICON_BULLETS,
+            ICON_NUMBERS,
+            ICON_TODO,
+        ] {
+            assert!(ctx.fonts(|fonts| fonts.has_glyphs(&icon(16.0), glyph)));
+            let galley = ctx.fonts(|fonts| {
+                fonts.layout_no_wrap(glyph.to_owned(), icon(16.0), super::ON_ACCENT)
+            });
+            let offset = galley.mesh_bounds.center() - galley.rect.center();
+            assert!(offset.length() <= 1.0, "{glyph:?} is off center by {offset:?}");
+        }
+    }
 
     #[test]
     fn both_weights_can_render_chinese() {
