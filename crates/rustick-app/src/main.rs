@@ -25,8 +25,7 @@ fn main() -> eframe::Result {
         std::env::set_var("WINIT_UNIX_BACKEND", "x11");
     }
 
-    // Root viewport must stay mapped on Wayland/X11; hiding it can exit the event loop.
-    // Desktop-first UX minimizes the manager when the tray is available (see app update).
+    // Root viewport is the manager. Closing it quits the app (see rustick-app/src/app.rs update).
     let (rgba, width, height) = tray::app_icon_rgba();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

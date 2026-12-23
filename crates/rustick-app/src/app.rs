@@ -526,18 +526,11 @@ impl eframe::App for RustickApp {
             // 窗口按钮的外观跟随界面主题，不跟随系统，否则两者不一致时失焦看不见。
             ctx.send_viewport_cmd(ViewportCommand::SetTheme(crate::theme::palette().window));
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-            if self.manager.visible {
-                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-            } else if self.tray.is_some() {
-                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
-            } else {
-                self.manager.visible = true;
-            }
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            self.manager.visible = true;
             self.run_smoke_actions();
             if self.quit {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
-            } else if self.manager.visible {
-                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
             }
         }
 
@@ -545,21 +538,17 @@ impl eframe::App for RustickApp {
         crate::sticky::fix_ime_commit(ctx);
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.quit {
+            // 关掉管理器等于退出整个应用，便签窗口一并结束。
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.flush_all();
-            if self.tray.is_some() {
-                self.manager.visible = false;
-                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
-            } else {
-                self.quit = true;
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-            }
+            self.quit = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
         }
 
         let mut actions = Vec::new();
 
         // 底部栏：状态提示 / 无托盘时的设置与退出入口（单独占位，不挤压列表高度计算）。
-        if self.manager.visible && (self.status.is_some() || self.tray.is_none()) {
+        if self.status.is_some() || self.tray.is_none() {
             egui::TopBottomPanel::bottom("manager-footer").show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if let Some(status) = &self.status {
@@ -581,37 +570,26 @@ impl eframe::App for RustickApp {
 
         let panel = egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::ZERO);
         egui::CentralPanel::default().frame(panel).show(ctx, |ui| {
-            if self.manager.visible {
-                let mut notes = self.store.list_notes().unwrap_or_default();
-                for note in &mut notes {
-                    if let Some(sticky) = self.stickies.get(&note.id) {
-                        note.title.clone_from(&sticky.note.title);
-                        note.body.clone_from(&sticky.note.body);
-                        note.group_name.clone_from(&sticky.note.group_name);
-                        note.readonly = sticky.note.readonly;
-                        note.sort_order = sticky.note.sort_order;
-                    }
+            let mut notes = self.store.list_notes().unwrap_or_default();
+            for note in &mut notes {
+                if let Some(sticky) = self.stickies.get(&note.id) {
+                    note.title.clone_from(&sticky.note.title);
+                    note.body.clone_from(&sticky.note.body);
+                    note.group_name.clone_from(&sticky.note.group_name);
+                    note.readonly = sticky.note.readonly;
+                    note.sort_order = sticky.note.sort_order;
                 }
-                // rustick-store/src/sqlite.rs SqliteStore::list_groups
-                let groups = self.store.list_groups().unwrap_or_default();
-                show_manager(
-                    ui,
-                    &notes,
-                    &groups,
-                    &self.store,
-                    &mut self.manager,
-                    &mut actions,
-                );
-            } else {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(40.0);
-                    ui.label(tr("Rustick 正在托盘运行", "Rustick is running in the tray"));
-                    ui.add_space(8.0);
-                    if ui.button(tr("打开管理器", "Open Manager")).clicked() {
-                        actions.push(AppAction::OpenManager);
-                    }
-                });
             }
+            // rustick-store/src/sqlite.rs SqliteStore::list_groups
+            let groups = self.store.list_groups().unwrap_or_default();
+            show_manager(
+                ui,
+                &notes,
+                &groups,
+                &self.store,
+                &mut self.manager,
+                &mut actions,
+            );
         });
 
         if self.manager.settings_open {

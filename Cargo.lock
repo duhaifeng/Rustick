@@ -3317,7 +3317,7 @@ dependencies = [
 
 [[package]]
 name = "rustick-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "eframe",
@@ -3337,7 +3337,7 @@ dependencies = [
 
 [[package]]
 name = "rustick-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "serde",
@@ -3347,7 +3347,7 @@ dependencies = [
 
 [[package]]
 name = "rustick-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "directories",

@@ -105,7 +105,9 @@ pack_deb() {
   install -m 0644 "$root/packaging/icon.png" \
     "$stage/usr/share/icons/hicolor/512x512/apps/rustick.png"
 
-  cat > "$stage/usr/share/applications/Rustick.desktop" <<'EOF'
+  # 文件名和 StartupWMClass 必须与窗口 app_id / WM_CLASS 一致（main.rs with_app_id），
+  # 否则 GNOME 无法把运行中的窗口关联到桌面入口，Ubuntu 程序坞就不显示图标。
+  cat > "$stage/usr/share/applications/dev.rustick.notes.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
 Name=Rustick
@@ -115,7 +117,7 @@ Exec=rustick
 Icon=rustick
 Terminal=false
 Categories=Utility;TextTools;Office;
-StartupWMClass=rustick
+StartupWMClass=dev.rustick.notes
 EOF
 
   shlibs=
