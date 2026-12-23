@@ -89,7 +89,7 @@ impl SqliteStore {
         };
         if bundle.version != FORMAT_VERSION {
             return Err(StoreError::Invalid(format!(
-                "不支持的导出版本: {}",
+                "unsupported export version: {}",
                 bundle.version
             )));
         }
@@ -128,7 +128,7 @@ impl SqliteStore {
 fn read_entry(archive: &mut ZipArchive<File>, name: &str) -> Result<Vec<u8>, StoreError> {
     match read_entry_optional(archive, name)? {
         Some(bytes) => Ok(bytes),
-        None => Err(StoreError::Invalid(format!("压缩包缺少 {name}"))),
+        None => Err(StoreError::Invalid(format!("missing {name} in archive"))),
     }
 }
 

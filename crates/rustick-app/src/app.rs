@@ -5,6 +5,7 @@ use rustick_core::{Note, NoteStore, WindowState};
 use rustick_store::SqliteStore;
 use uuid::Uuid;
 
+use crate::i18n::tr;
 use crate::manager::{show_manager, show_settings_viewport, ManagerState};
 use crate::sticky::{flush_geometry, flush_note, show_sticky_viewport, StickyUiState};
 use crate::tray::{TrayCommand, TrayHandle};
@@ -19,6 +20,8 @@ pub enum AppAction {
     HideAll,
     OpenManager,
     OpenSettings,
+    /// 设置里切换了语言，菜单栏和托盘菜单要重建。
+    LanguageChanged,
     SetGroup(Uuid, String),
     DeleteGroup(String),
     RenameGroup(String, String),
@@ -45,8 +48,12 @@ pub struct RustickApp {
 impl RustickApp {
     pub fn new(cc: &eframe::CreationContext<'_>, store: SqliteStore) -> Self {
         let settings = store.get_settings().unwrap_or_default();
+        // rustick-app/src/i18n.rs set_language，要早于托盘和菜单的创建
+        crate::i18n::set_language(&settings.language);
         // rustick-app/src/theme.rs apply
         crate::theme::apply(&cc.egui_ctx, &settings);
+        // rustick-app/src/theme.rs ui_fonts，提前在后台扫描，打开设置时不用等
+        std::thread::spawn(crate::theme::ui_fonts);
         let tray = TrayHandle::try_create(&cc.egui_ctx).map(|(h, _)| h);
         if tray.is_none() {
             eprintln!("Rustick: system tray unavailable; use manager window controls.");
@@ -150,7 +157,7 @@ impl RustickApp {
             let notes = self.store.list_notes().unwrap_or_default();
             if notes.is_empty() {
                 self.create_note(true);
-                self.status = Some("已创建一张新便签，可从托盘继续新建。".into());
+                self.status = Some(tr("已创建一张新便签，可从托盘继续新建。", "Created a new note. Use the tray icon to add more.").into());
             }
             return;
         }
@@ -163,7 +170,7 @@ impl RustickApp {
         let note = Note::new("");
         let id = note.id;
         if let Err(e) = self.store.upsert_note(&note) {
-            self.status = Some(format!("创建失败: {e}"));
+            self.status = Some(format!("{}: {e}", tr("创建失败", "Create failed")));
             return id;
         }
         let mut ws = WindowState::default_for(id);
@@ -221,7 +228,7 @@ impl RustickApp {
     fn delete_note(&mut self, id: Uuid) {
         self.hide_sticky(id);
         if let Err(e) = self.store.soft_delete_note(id) {
-            self.status = Some(format!("删除失败: {e}"));
+            self.status = Some(format!("{}: {e}", tr("删除失败", "Delete failed")));
         }
     }
 
@@ -244,7 +251,7 @@ impl RustickApp {
         }
         // rustick-store/src/sqlite.rs SqliteStore::rename_group
         if let Err(e) = self.store.rename_group(&old, &new) {
-            self.status = Some(format!("分组保存失败: {e}"));
+            self.status = Some(format!("{}: {e}", tr("分组保存失败", "Saving group failed")));
         }
     }
 
@@ -260,7 +267,7 @@ impl RustickApp {
         note.group_name = group;
         note.touch();
         if let Err(e) = self.store.upsert_note(&note) {
-            self.status = Some(format!("分组保存失败: {e}"));
+            self.status = Some(format!("{}: {e}", tr("分组保存失败", "Saving group failed")));
         }
     }
 
@@ -286,14 +293,14 @@ impl RustickApp {
         note.body = body;
         note.touch();
         if let Err(err) = self.store.upsert_note(&note) {
-            self.status = Some(format!("保存失败: {err}"));
+            self.status = Some(format!("{}: {err}", tr("保存失败", "Save failed")));
         }
     }
 
     fn export_notes(&mut self) {
         self.flush_all();
         let Some(path) = rfd::FileDialog::new()
-            .set_title("导出便签")
+            .set_title(tr("导出便签", "Export Notes"))
             .add_filter("Zip", &["zip"])
             .set_file_name("rustick-notes.zip")
             .save_file()
@@ -311,14 +318,18 @@ impl RustickApp {
         };
         // rustick-store/src/transfer.rs SqliteStore::export_notes_zip
         match self.store.export_notes_zip(&path) {
-            Ok(count) => self.status = Some(format!("已导出 {count} 张便签")),
-            Err(err) => self.status = Some(format!("导出失败: {err}")),
+            Ok(count) => {
+                self.status = Some(
+                    tr("已导出 {} 张便签", "Notes exported: {}").replace("{}", &count.to_string()),
+                );
+            }
+            Err(err) => self.status = Some(format!("{}: {err}", tr("导出失败", "Export failed"))),
         }
     }
 
     fn import_notes(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .set_title("导入便签")
+            .set_title(tr("导入便签", "Import Notes"))
             .add_filter("Zip", &["zip"])
             .pick_file()
         else {
@@ -327,12 +338,16 @@ impl RustickApp {
         // rustick-store/src/transfer.rs SqliteStore::import_notes_zip
         match self.store.import_notes_zip(&path) {
             Ok(report) => {
-                self.status = Some(format!(
-                    "已导入 {} 张，跳过 {} 张（便签 ID 已存在）",
-                    report.imported, report.skipped
-                ));
+                self.status = Some(
+                    tr(
+                        "已导入 {n} 张，跳过 {s} 张（便签 ID 已存在）",
+                        "Notes imported: {n}, skipped: {s} (ID already exists)",
+                    )
+                    .replace("{n}", &report.imported.to_string())
+                    .replace("{s}", &report.skipped.to_string()),
+                );
             }
-            Err(err) => self.status = Some(format!("导入失败: {err}")),
+            Err(err) => self.status = Some(format!("{}: {err}", tr("导入失败", "Import failed"))),
         }
     }
 
@@ -370,6 +385,15 @@ impl RustickApp {
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
                 AppAction::OpenSettings => self.manager.open_settings(),
+                AppAction::LanguageChanged => {
+                    // rustick-app/src/i18n.rs set_language
+                    crate::i18n::set_language(&self.manager.settings.language);
+                    if let Some(tray) = &mut self.tray {
+                        // rustick-app/src/tray.rs reload_menus
+                        tray.reload_menus();
+                    }
+                    ctx.request_repaint();
+                }
                 AppAction::SetGroup(id, group) => self.set_group(id, group),
                 AppAction::RenameGroup(old, new) => self.rename_group(old, new),
                 AppAction::DeleteGroup(group) => {
@@ -387,7 +411,7 @@ impl RustickApp {
                     }
                     // rustick-store/src/sqlite.rs SqliteStore::delete_group
                     if let Err(e) = self.store.delete_group(&group) {
-                        self.status = Some(format!("分组保存失败: {e}"));
+                        self.status = Some(format!("{}: {e}", tr("分组保存失败", "Saving group failed")));
                     }
                 }
                 AppAction::SetNoteText(id, title, body) => self.set_note_text(id, title, body),
@@ -440,8 +464,8 @@ impl eframe::App for RustickApp {
         if self.first_frame {
             self.first_frame = false;
             self.restore_open_stickies();
-            // 界面固定浅色，窗口按钮也要用浅色外观，否则深色系统下失焦时看不见。
-            ctx.send_viewport_cmd(ViewportCommand::SetTheme(egui::SystemTheme::Light));
+            // 窗口按钮的外观跟随界面主题，不跟随系统，否则两者不一致时失焦看不见。
+            ctx.send_viewport_cmd(ViewportCommand::SetTheme(crate::theme::palette().window));
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             if self.manager.visible {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
@@ -484,10 +508,10 @@ impl eframe::App for RustickApp {
                     }
                     if self.tray.is_none() {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("退出").clicked() {
+                            if ui.button(tr("退出", "Quit")).clicked() {
                                 actions.push(AppAction::Quit);
                             }
-                            if ui.button("设置").clicked() {
+                            if ui.button(tr("设置", "Settings")).clicked() {
                                 actions.push(AppAction::OpenSettings);
                             }
                         });
@@ -520,9 +544,9 @@ impl eframe::App for RustickApp {
             } else {
                 ui.vertical_centered(|ui| {
                     ui.add_space(40.0);
-                    ui.label("Rustick 正在托盘运行");
+                    ui.label(tr("Rustick 正在托盘运行", "Rustick is running in the tray"));
                     ui.add_space(8.0);
-                    if ui.button("打开管理器").clicked() {
+                    if ui.button(tr("打开管理器", "Open Manager")).clicked() {
                         actions.push(AppAction::OpenManager);
                     }
                 });
@@ -530,7 +554,7 @@ impl eframe::App for RustickApp {
         });
 
         if self.manager.settings_open {
-            show_settings_viewport(ctx, &self.store, &mut self.manager);
+            show_settings_viewport(ctx, &self.store, &mut self.manager, &mut actions);
         }
 
         let ids: Vec<Uuid> = self.stickies.keys().copied().collect();

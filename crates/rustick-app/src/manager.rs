@@ -8,21 +8,22 @@ use egui::{
     ViewportId,
 };
 use rustick_core::{
-    AppSettings, Note, NoteStore, MAX_FONT_SIZE, MIN_FONT_SIZE,
+    AppSettings, Note, NoteStore, MAX_FONT_SIZE, MAX_LINE_HEIGHT, MIN_FONT_SIZE, MIN_LINE_HEIGHT,
 };
 use rustick_store::SqliteStore;
 use uuid::Uuid;
 
 use crate::app::AppAction;
+use crate::i18n::tr;
 use crate::sticky::{
     decode_preview, ink_on, paper_rgb, parse_body_parts, parts_to_body, remove_image_markdown,
     thumbnail_max_size, BodyPart, ImagePreview,
 };
-use crate::theme::{self, ACCENT, ACCENT_DEEP, DANGER, INK, MUTED, MENU_BAR_H, TITLEBAR_H};
+use crate::theme::{self, palette, ACCENT, MENU_BAR_H, ON_ACCENT, TITLEBAR_H};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
-    Appearance,
+    General,
     Sync,
     About,
 }
@@ -42,6 +43,7 @@ pub struct ManagerState {
     pub status: Option<String>,
     pub settings_open: bool,
     settings_tab: SettingsTab,
+    about_icon: Option<egui::TextureHandle>,
     selected: Option<Uuid>,
     pub(crate) edit_note: Option<Uuid>,
     edit_title: String,
@@ -71,7 +73,8 @@ impl ManagerState {
             settings_dirty: false,
             status: None,
             settings_open: false,
-            settings_tab: SettingsTab::Appearance,
+            settings_tab: SettingsTab::General,
+            about_icon: None,
             selected: None,
             edit_note: None,
             edit_title: String::new(),
@@ -93,7 +96,7 @@ impl ManagerState {
     }
 
     pub fn open_settings(&mut self) {
-        self.settings_tab = SettingsTab::Appearance;
+        self.settings_tab = SettingsTab::General;
         self.settings_open = true;
         self.settings_raise = true;
     }
@@ -104,15 +107,15 @@ fn new_note_button(ui: &mut egui::Ui) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
     if resp.hovered() {
         let fill = if resp.is_pointer_button_down_on() {
-            theme::BORDER
+            palette().border
         } else {
-            theme::HOVER
+            palette().hover
         };
         ui.painter().rect_filled(rect, 8.0, fill);
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     // 缺角方框 + 斜放的笔，按 24 格坐标缩放绘制。
-    let stroke = Stroke::new(1.6_f32, ACCENT_DEEP);
+    let stroke = Stroke::new(1.6_f32, palette().accent_deep);
     let at =
         |x: f32, y: f32| rect.center() + (Vec2::new(x, y) - Vec2::splat(12.0)) * (19.0 / 24.0);
     let painter = ui.painter();
@@ -140,7 +143,7 @@ fn new_note_button(ui: &mut egui::Ui) -> egui::Response {
             .to_vec(),
         stroke,
     ));
-    resp.on_hover_text("新建便签")
+    resp.on_hover_text(tr("新建便签", "New Note"))
 }
 
 pub fn show_manager(
@@ -170,41 +173,41 @@ pub fn show_manager(
             .exact_height(MENU_BAR_H)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG)
+                    .fill(palette().bg)
                     .inner_margin(Margin {
                         left: 12,
                         right: 12,
                         top: 4,
                         bottom: 0,
                     })
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER)),
+                    .stroke(Stroke::new(1.0_f32, palette().border)),
             )
             .show_inside(ui, |ui| {
                 egui::menu::bar(ui, |ui| {
-                    ui.menu_button("文件", |ui| {
+                    ui.menu_button(tr("文件", "File"), |ui| {
                         if ui
-                            .button("导入便签…")
-                            .on_hover_text("从 zip 导入，已有便签 ID 会跳过")
+                            .button(tr("导入便签…", "Import Notes…"))
+                            .on_hover_text(tr("从 zip 导入，已有便签 ID 会跳过", "Import from a zip; notes that already exist are skipped"))
                             .clicked()
                         {
                             actions.push(AppAction::ImportNotes);
                             ui.close_menu();
                         }
                         if ui
-                            .button("导出便签…")
-                            .on_hover_text("将全部便签导出为 zip")
+                            .button(tr("导出便签…", "Export Notes…"))
+                            .on_hover_text(tr("将全部便签导出为 zip", "Export all notes to a zip"))
                             .clicked()
                         {
                             actions.push(AppAction::ExportNotes);
                             ui.close_menu();
                         }
                     });
-                    ui.menu_button("设置", |ui| {
-                        if ui.button("偏好设置…").clicked() {
+                    ui.menu_button(tr("设置", "Settings"), |ui| {
+                        if ui.button(tr("偏好设置…", "Preferences…")).clicked() {
                             actions.push(AppAction::OpenSettings);
                             ui.close_menu();
                         }
-                        if ui.button("关于 Rustick").clicked() {
+                        if ui.button(tr("关于 Rustick", "About Rustick")).clicked() {
                             state.settings_tab = SettingsTab::About;
                             state.settings_open = true;
                             state.settings_raise = true;
@@ -243,15 +246,19 @@ pub fn show_manager(
                     }
                     ui.add(
                         egui::TextEdit::singleline(&mut state.search)
-                            .hint_text("🔍 搜索")
+                            .hint_text(tr("🔍 搜索", "🔍 Search"))
                             .margin(Margin::symmetric(10, 7))
                             .desired_width(ui.available_width()),
                     );
                 });
             });
             ui.label(
-                RichText::new(format!("{} 张便签", notes.len()))
-                    .color(MUTED)
+                RichText::new(format!(
+                    "{} {}",
+                    notes.len(),
+                    tr("张便签", if notes.len() == 1 { "note" } else { "notes" })
+                ))
+                    .color(palette().muted)
                     .size(12.0),
             );
 
@@ -275,8 +282,8 @@ pub fn show_manager(
                     if notes.is_empty() && names.is_empty() {
                         ui.add_space(48.0);
                         ui.vertical_centered(|ui| {
-                            ui.label(RichText::new("还没有便签").font(theme::bold(16.0)));
-                            ui.label(RichText::new("点搜索框右侧的按钮新建").color(MUTED).size(12.5));
+                            ui.label(RichText::new(tr("还没有便签", "No notes yet")).font(theme::bold(16.0)));
+                            ui.label(RichText::new(tr("点搜索框右侧的按钮新建", "Use the button next to search")).color(palette().muted).size(12.5));
                         });
                         return;
                     }
@@ -300,7 +307,7 @@ pub fn show_manager(
                     }
                     if !any {
                         ui.add_space(24.0);
-                        ui.label(RichText::new("没有匹配的便签").color(MUTED));
+                        ui.label(RichText::new(tr("没有匹配的便签", "No matching notes")).color(palette().muted));
                     }
                 });
 
@@ -308,9 +315,9 @@ pub fn show_manager(
             let (zone, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 46.0), Sense::hover());
             let (zone_line, zone_text) = if dragging {
-                (ACCENT_DEEP, ACCENT_DEEP)
+                (palette().accent_deep, palette().accent_deep)
             } else {
-                (theme::BORDER, MUTED)
+                (palette().border, palette().muted)
             };
             let corners = [
                 zone.left_top(),
@@ -329,9 +336,9 @@ pub fn show_manager(
                 zone.center(),
                 Align2::CENTER_CENTER,
                 if dragging {
-                    "松开鼠标，新建分组"
+                    tr("松开鼠标，新建分组", "Release to create a group")
                 } else {
-                    "拖动便签到这里，新建分组"
+                    tr("拖动便签到这里，新建分组", "Drag a note here to create a group")
                 },
                 egui::FontId::proportional(12.5),
                 zone_text,
@@ -346,7 +353,8 @@ pub fn show_manager(
     let pane_fill = selected.map_or(ui.visuals().panel_fill, |n| {
         // 编辑区只带一点便签色，大面积铺满会和侧栏冲突。
         let (r, g, b) = paper_rgb(n.color);
-        theme::SURFACE.lerp_to_gamma(Color32::from_rgb(r, g, b), 0.32)
+        let tint = if ui.visuals().dark_mode { 0.1 } else { 0.32 };
+        palette().surface.lerp_to_gamma(Color32::from_rgb(r, g, b), tint)
     });
     egui::CentralPanel::default()
         .frame(
@@ -393,7 +401,7 @@ pub fn show_manager(
             painter.rect_stroke(
                 *rect,
                 10.0,
-                Stroke::new(1.5_f32, ACCENT_DEEP),
+                Stroke::new(1.5_f32, palette().accent_deep),
                 StrokeKind::Inside,
             );
         }
@@ -457,7 +465,7 @@ fn show_new_group_dialog(
         .show(ctx, |ui| {
             egui::Frame::new()
                 .fill(visuals.window_fill)
-                .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                .stroke(Stroke::new(1.0_f32, palette().border))
                 .corner_radius(CornerRadius::same(16))
                 .shadow(egui::Shadow {
                     offset: [0, 12],
@@ -468,17 +476,20 @@ fn show_new_group_dialog(
                 .inner_margin(Margin::same(20))
                 .show(ui, |ui| {
                     ui.set_width(300.0);
-                    ui.label(RichText::new("新建分组").font(theme::bold(17.0)));
+                    ui.label(RichText::new(tr("新建分组", "New Group")).font(theme::bold(17.0)));
                     ui.add_space(2.0);
                     ui.label(
-                        RichText::new(format!("把「{note_title}」放进这个分组"))
-                            .color(MUTED)
+                        RichText::new(
+                            tr("把「{}」放进这个分组", "Move “{}” into this group")
+                                .replace("{}", note_title),
+                        )
+                            .color(palette().muted)
                             .size(13.0),
                     );
                     ui.add_space(12.0);
                     let edit = ui.add(
                         egui::TextEdit::singleline(&mut state.new_group_name)
-                            .hint_text("分组名称，例如：工作")
+                            .hint_text(tr("分组名称，例如：工作", "Group name, e.g. Work"))
                             .desired_width(300.0)
                             .margin(Margin::symmetric(12, 10)),
                     );
@@ -490,7 +501,7 @@ fn show_new_group_dialog(
                     ui.add_space(14.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let create =
-                            egui::Button::new(RichText::new("创建").color(INK))
+                            egui::Button::new(RichText::new(tr("创建", "Create")).color(ON_ACCENT))
                                 .fill(ACCENT)
                                 .stroke(Stroke::NONE)
                                 .min_size(Vec2::new(76.0, 34.0));
@@ -501,7 +512,7 @@ fn show_new_group_dialog(
                             *confirm = true;
                         }
                         if ui
-                            .add(egui::Button::new("取消").min_size(Vec2::new(76.0, 34.0)))
+                            .add(egui::Button::new(tr("取消", "Cancel")).min_size(Vec2::new(76.0, 34.0)))
                             .clicked()
                         {
                             *cancel = true;
@@ -522,7 +533,7 @@ fn show_new_group_dialog(
 
 fn note_title(note: &Note) -> String {
     if note.title.trim().is_empty() {
-        "未命名便签".into()
+        tr("未命名便签", "Untitled").into()
     } else {
         note.title.clone()
     }
@@ -542,7 +553,7 @@ fn show_group(
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
         let on_row = ui.rect_contains_pointer(rect) && state.dragging.is_none();
         let show_disband = on_row && !name.is_empty();
-        let text_color = MUTED;
+        let text_color = palette().muted;
         let c = Pos2::new(rect.left() + 8.0, rect.center().y);
         let tri = if collapsed {
             vec![
@@ -565,7 +576,7 @@ fn show_group(
             Align2::RIGHT_CENTER,
             notes.len().to_string(),
             egui::FontId::proportional(12.0),
-            MUTED,
+            palette().muted,
         );
         let name_rect = Rect::from_min_max(
             Pos2::new(rect.left() + 18.0, rect.top()),
@@ -576,7 +587,7 @@ fn show_group(
             ui.painter().text(
                 name_rect.left_center(),
                 Align2::LEFT_CENTER,
-                "默认分组",
+                tr("默认分组", "Default"),
                 theme::bold(12.5),
                 text_color,
             );
@@ -649,16 +660,16 @@ fn show_group(
                     egui::Id::new(("group-disband", name)),
                     Sense::click(),
                 )
-                .on_hover_text("解散分组，便签回到默认分组");
+                .on_hover_text(tr("解散分组，便签回到默认分组", "Ungroup; notes move back to Default"));
             disband_hovered = disband.hovered();
             let icon_color = if disband_hovered {
-                DANGER
+                palette().danger
             } else {
                 text_color.gamma_multiply(0.75)
             };
             if disband_hovered {
                 ui.painter()
-                    .rect_filled(btn_rect, 6.0, DANGER.gamma_multiply(0.18));
+                    .rect_filled(btn_rect, 6.0, palette().danger.gamma_multiply(0.18));
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
             let stroke = Stroke::new(1.3_f32, icon_color);
@@ -689,7 +700,7 @@ fn show_group(
         }
         if !collapsed {
             if notes.is_empty() {
-                ui.label(RichText::new("拖动便签到这里").color(MUTED).size(12.0));
+                ui.label(RichText::new(tr("拖动便签到这里", "Drag notes here")).color(palette().muted).size(12.0));
             }
             ui.spacing_mut().item_spacing.y = 0.0;
             for note in notes {
@@ -728,14 +739,14 @@ fn note_card(
         let ink = ink_on(note.color);
         (ink, ink.gamma_multiply(0.7))
     } else {
-        (INK, MUTED)
+        (palette().ink, palette().muted)
     };
     let row = rect.shrink2(Vec2::new(0.0, 1.0));
     if selected {
         painter.rect_filled(row, 10.0, paper);
     } else {
         if resp.hovered() {
-            painter.rect_filled(row, 10.0, theme::HOVER);
+            painter.rect_filled(row, 10.0, palette().hover);
         }
         let pill = Rect::from_min_max(
             Pos2::new(row.left() + 4.0, row.top() + 12.0),
@@ -746,7 +757,7 @@ fn note_card(
         painter.rect_stroke(
             pill,
             2.5,
-            Stroke::new(1.0_f32, paper.lerp_to_gamma(INK, 0.22)),
+            Stroke::new(1.0_f32, paper.lerp_to_gamma(palette().ink, 0.22)),
             StrokeKind::Inside,
         );
     }
@@ -786,7 +797,7 @@ fn note_card(
         .find(|l| !l.trim().is_empty())
         .unwrap_or_default();
     let first_line = if first_line.contains("attachment://") {
-        "图片"
+        tr("图片", "Image")
     } else {
         first_line
     };
@@ -810,7 +821,7 @@ fn note_card(
                 egui::Id::new(("note-popout", note.id)),
                 Sense::click(),
             )
-            .on_hover_text("弹出为屏幕便签");
+            .on_hover_text(tr("弹出为屏幕便签", "Open as a sticky note"));
         let pop_hovered = pop.hovered();
         action_hovered |= pop_hovered;
         if pop_hovered {
@@ -819,7 +830,7 @@ fn note_card(
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         let pop_color = if pop_hovered {
-            ACCENT_DEEP
+            palette().accent_deep
         } else {
             title_color.gamma_multiply(0.75)
         };
@@ -867,12 +878,12 @@ fn note_card(
                 egui::Id::new(("note-delete", note.id)),
                 Sense::click(),
             )
-            .on_hover_text("删除便签");
+            .on_hover_text(tr("删除便签", "Delete note"));
         let delete_hovered = del.hovered();
         action_hovered |= delete_hovered;
         if delete_hovered {
             ui.painter()
-                .rect_filled(btn_rect, 6.0, DANGER.gamma_multiply(0.18));
+                .rect_filled(btn_rect, 6.0, palette().danger.gamma_multiply(0.18));
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         ui.painter().text(
@@ -881,7 +892,7 @@ fn note_card(
             "🗑",
             egui::FontId::proportional(14.0),
             if delete_hovered {
-                DANGER
+                palette().danger
             } else {
                 title_color.gamma_multiply(0.75)
             },
@@ -916,7 +927,7 @@ fn show_preview(
         state.edit_note = None;
         ui.add_space(80.0);
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new("没有可预览的便签").size(15.0).color(MUTED));
+            ui.label(RichText::new(tr("没有可预览的便签", "No note to preview")).size(15.0).color(palette().muted));
         });
         return;
     };
@@ -930,14 +941,19 @@ fn show_preview(
     if state.preview.image.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         state.preview.close();
     }
-    let ink = ink_on(note.color);
+    // 深色主题下编辑区是深底，不能再用纸张上的墨色。
+    let ink = if ui.visuals().dark_mode {
+        palette().ink
+    } else {
+        ink_on(note.color)
+    };
     let weak = ink.gamma_multiply(0.62);
     let mut changed = false;
     let mut focused = false;
     ui.spacing_mut().item_spacing.y = 2.0;
     let title = ui.add(
         egui::TextEdit::singleline(&mut state.edit_title)
-            .hint_text(RichText::new("标题").color(weak))
+            .hint_text(RichText::new(tr("标题", "Title")).color(weak))
             .font(theme::bold(22.0))
             .margin(Margin::symmetric(0, 2))
             .text_color(ink)
@@ -1033,10 +1049,14 @@ fn show_preview(
                             .margin(Margin::symmetric(0, 4));
                         if only_text {
                             edit = edit
-                                .hint_text(RichText::new("写点什么").color(weak))
+                                .hint_text(RichText::new(tr("写点什么", "Write something")).color(weak))
                                 .min_size(Vec2::new(ui.available_width(), edit_h));
                         }
-                        let resp = ui.add(edit);
+                        // rustick-app/src/theme.rs layout_note
+                        let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
+                            theme::layout_note(ui, text, wrap_width, ink)
+                        };
+                        let resp = ui.add(edit.layouter(&mut layouter));
                         if resp.changed() {
                             parts[index] = BodyPart::Text(text.clone());
                             changed = true;
@@ -1090,25 +1110,25 @@ fn show_preview(
                                         .corner_radius(CornerRadius::same(8))
                                         .sense(Sense::click()),
                                     )
-                                    .on_hover_text("单击查看原图");
+                                    .on_hover_text(tr("单击查看原图", "Click to view full size"));
                                 if image.clicked() {
                                     state.preview.open(id);
                                 }
                             } else if state.image_failed.contains(&id) {
                                 ui.label(
-                                    RichText::new("无法显示这张图片")
-                                        .color(Color32::from_rgb(160, 30, 30))
+                                    RichText::new(tr("无法显示这张图片", "Can't display this image"))
+                                        .color(palette().danger)
                                         .size(13.0),
                                 );
                             } else {
-                                ui.label(RichText::new("正在载入图片").color(ink).size(13.0));
+                                ui.label(RichText::new(tr("正在载入图片", "Loading image")).color(ink).size(13.0));
                             }
                             if ui
                                 .add_sized(
                                     Vec2::splat(28.0),
                                     egui::Button::new(RichText::new("×").size(18.0).color(ink)).frame(false),
                                 )
-                                .on_hover_text("删除图片")
+                                .on_hover_text(tr("删除图片", "Remove image"))
                                 .clicked()
                             {
                                 delete_id = Some(id);
@@ -1148,13 +1168,18 @@ fn show_preview(
     }
 }
 
-pub fn show_settings_viewport(ctx: &egui::Context, store: &SqliteStore, state: &mut ManagerState) {
+pub fn show_settings_viewport(
+    ctx: &egui::Context,
+    store: &SqliteStore,
+    state: &mut ManagerState,
+    actions: &mut Vec<AppAction>,
+) {
     ctx.show_viewport_immediate(
         ViewportId::from_hash_of("rustick-settings"),
         ViewportBuilder::default()
-            .with_title("Rustick 设置")
-            .with_inner_size([440.0, 330.0])
-            .with_min_inner_size([400.0, 330.0]),
+            .with_title(tr("Rustick 设置", "Rustick Settings"))
+            .with_inner_size([440.0, 430.0])
+            .with_min_inner_size([420.0, 420.0]),
         |ctx, _| {
             crate::sticky::fix_ime_commit(ctx);
             if ctx.input(|i| i.viewport().close_requested()) {
@@ -1162,16 +1187,16 @@ pub fn show_settings_viewport(ctx: &egui::Context, store: &SqliteStore, state: &
             }
             if state.settings_raise {
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
-                ctx.send_viewport_cmd(ViewportCommand::SetTheme(egui::SystemTheme::Light));
+                ctx.send_viewport_cmd(ViewportCommand::SetTheme(palette().window));
                 state.settings_raise = false;
             }
-            let frame = egui::Frame::new().fill(theme::BG).inner_margin(20);
+            let frame = egui::Frame::new().fill(palette().bg).inner_margin(20);
             egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
                 // 居中的分段切换，各段等宽，选中时文字不会跳动。
                 let tabs = [
-                    (SettingsTab::Appearance, "外观"),
-                    (SettingsTab::Sync, "同步"),
-                    (SettingsTab::About, "关于"),
+                    (SettingsTab::General, tr("通用", "General")),
+                    (SettingsTab::Sync, tr("同步", "Sync")),
+                    (SettingsTab::About, tr("关于", "About")),
                 ];
                 let seg = Vec2::new(76.0, 26.0);
                 let (row, _) =
@@ -1180,7 +1205,7 @@ pub fn show_settings_viewport(ctx: &egui::Context, store: &SqliteStore, state: &
                     row.center(),
                     Vec2::new(seg.x * tabs.len() as f32 + 4.0, 30.0),
                 );
-                ui.painter().rect_filled(rail, 8.0, theme::HOVER);
+                ui.painter().rect_filled(rail, 8.0, palette().hover);
                 for (index, (tab, label)) in tabs.into_iter().enumerate() {
                     let rect = Rect::from_min_size(
                         rail.min + Vec2::new(2.0 + seg.x * index as f32, 2.0),
@@ -1192,8 +1217,8 @@ pub fn show_settings_viewport(ctx: &egui::Context, store: &SqliteStore, state: &
                         ui.painter().rect(
                             rect,
                             CornerRadius::same(6),
-                            theme::SURFACE,
-                            Stroke::new(1.0_f32, theme::BORDER),
+                            palette().surface,
+                            Stroke::new(1.0_f32, palette().border),
                             StrokeKind::Inside,
                         );
                     }
@@ -1202,7 +1227,7 @@ pub fn show_settings_viewport(ctx: &egui::Context, store: &SqliteStore, state: &
                         Align2::CENTER_CENTER,
                         label,
                         egui::FontId::proportional(13.0),
-                        if selected { INK } else { MUTED },
+                        if selected { palette().ink } else { palette().muted },
                     );
                     if resp.clicked() && !selected {
                         state.settings_tab = tab;
@@ -1212,34 +1237,87 @@ pub fn show_settings_viewport(ctx: &egui::Context, store: &SqliteStore, state: &
                 ui.add_space(20.0);
 
                 match state.settings_tab {
-                    SettingsTab::Appearance => {
+                    SettingsTab::General => {
                         let mut font_changed = false;
+                        let mut language_changed = false;
+                        let mut theme_changed = false;
                         let mut size_done = false;
+                        let mut line_done = false;
                         ui.spacing_mut().interact_size.y = 28.0;
                         egui::Grid::new("appearance_grid")
                             .num_columns(2)
                             .spacing([16.0, 14.0])
                             .show(ui, |ui| {
-                                ui.label("界面字体");
-                                egui::ComboBox::from_id_salt("settings-font-family")
-                                    .selected_text(theme::font_label(&state.settings.font_family))
+                                ui.label(tr("语言", "Language"));
+                                let languages =
+                                    [("", tr("跟随系统", "System")), ("zh", "中文"), ("en", "English")];
+                                let current = languages
+                                    .iter()
+                                    .find(|(id, _)| *id == state.settings.language)
+                                    .unwrap_or(&languages[0]);
+                                egui::ComboBox::from_id_salt("settings-language")
+                                    .selected_text(current.1)
                                     .width(260.0)
                                     .show_ui(ui, |ui| {
-                                        for font in theme::ui_fonts() {
-                                            font_changed |= ui
+                                        for (id, label) in languages {
+                                            language_changed |= ui
                                                 .selectable_value(
-                                                    &mut state.settings.font_family,
-                                                    font.id.to_string(),
-                                                    font.label,
+                                                    &mut state.settings.language,
+                                                    id.to_string(),
+                                                    label,
                                                 )
                                                 .changed();
                                         }
                                     });
                                 ui.end_row();
 
-                                ui.label("正文字号");
+                                ui.label(tr("主题", "Theme"));
+                                ui.horizontal(|ui| {
+                                    for (id, label) in
+                                        [("light", tr("浅色", "Light")), ("dark", tr("深色", "Dark"))]
+                                    {
+                                        theme_changed |= ui
+                                            .selectable_value(
+                                                &mut state.settings.theme,
+                                                id.to_string(),
+                                                label,
+                                            )
+                                            .changed();
+                                    }
+                                });
+                                ui.end_row();
+
+                                ui.label(tr("界面字体", "Font"));
+                                let default_label = tr("系统默认", "System Default");
+                                // rustick-app/src/theme.rs ui_fonts
+                                let fonts = theme::ui_fonts();
+                                let current = fonts
+                                    .iter()
+                                    .find(|font| font.id == state.settings.font_family)
+                                    .map_or(default_label, |font| font.label());
+                                egui::ComboBox::from_id_salt("settings-font-family")
+                                    .selected_text(current)
+                                    .width(260.0)
+                                    .height(190.0)
+                                    .show_ui(ui, |ui| {
+                                        let options = fonts.iter().map(|f| (f.id.as_str(), f.label()));
+                                        for (id, label) in
+                                            std::iter::once(("", default_label)).chain(options)
+                                        {
+                                            font_changed |= ui
+                                                .selectable_value(
+                                                    &mut state.settings.font_family,
+                                                    id.to_string(),
+                                                    label,
+                                                )
+                                                .changed();
+                                        }
+                                    });
+                                ui.end_row();
+
+                                ui.label(tr("正文字号", "Note text size"));
                                 ui.spacing_mut().slider_width = 200.0;
-                                ui.visuals_mut().widgets.inactive.bg_fill = theme::BORDER;
+                                ui.visuals_mut().widgets.inactive.bg_fill = palette().border;
                                 let size = ui.add(
                                     egui::Slider::new(
                                         &mut state.settings.font_size,
@@ -1257,31 +1335,70 @@ pub fn show_settings_viewport(ctx: &egui::Context, store: &SqliteStore, state: &
                                 size_done =
                                     size.drag_stopped() || (size.changed() && !size.dragged());
                                 ui.end_row();
+
+                                ui.label(tr("行间距", "Line spacing"));
+                                ui.spacing_mut().slider_width = 200.0;
+                                ui.visuals_mut().widgets.inactive.bg_fill = palette().border;
+                                let line = ui.add(
+                                    egui::Slider::new(
+                                        &mut state.settings.line_height,
+                                        MIN_LINE_HEIGHT..=MAX_LINE_HEIGHT,
+                                    )
+                                    .step_by(0.1)
+                                    .fixed_decimals(1)
+                                    .trailing_fill(true),
+                                );
+                                if line.changed() {
+                                    // rustick-app/src/theme.rs set_note_line_height
+                                    theme::set_note_line_height(state.settings.line_height);
+                                }
+                                line_done =
+                                    line.drag_stopped() || (line.changed() && !line.dragged());
+                                ui.end_row();
                             });
                         ui.add_space(14.0);
                         ui.label(
-                            RichText::new("便签正文预览：今天要做的事 Rustick 123")
-                                .text_style(theme::note_text()),
+                            RichText::new(tr(
+                                "便签正文预览：今天要做的事\nRustick 行间距 123",
+                                "Preview: things to do today\nRustick line spacing 123",
+                            ))
+                            .text_style(theme::note_text())
+                            .line_height(Some(theme::note_line_height(state.settings.font_size))),
                         );
                         if font_changed {
                             // rustick-app/src/theme.rs apply
                             theme::apply(ui.ctx(), &state.settings);
                         }
-                        if font_changed || size_done {
+                        if theme_changed {
+                            // rustick-app/src/theme.rs set_theme
+                            theme::set_theme(ui.ctx(), &state.settings.theme);
+                            // 设置窗口和管理器窗口的标题栏按钮一起切换。
+                            for id in [ui.ctx().viewport_id(), ViewportId::ROOT] {
+                                ui.ctx().send_viewport_cmd_to(
+                                    id,
+                                    ViewportCommand::SetTheme(palette().window),
+                                );
+                            }
+                        }
+                        if language_changed {
+                            // rustick-app/src/app.rs handle_actions
+                            actions.push(AppAction::LanguageChanged);
+                        }
+                        if font_changed || size_done || line_done || language_changed || theme_changed {
                             // rustick-store/src/sqlite.rs NoteStore::save_settings
                             state.status = store
                                 .save_settings(&state.settings)
                                 .err()
-                                .map(|e| format!("保存失败: {e}"));
+                                .map(|e| format!("{}: {e}", tr("保存失败", "Save failed")));
                         }
                         if let Some(status) = &state.status {
-                            ui.label(RichText::new(status).color(DANGER));
+                            ui.label(RichText::new(status).color(palette().danger));
                         }
                     }
                     SettingsTab::Sync => {
                         ui.label(
-                            RichText::new("自建服务器账号 — 当前版本不会联网。")
-                                .color(MUTED)
+                            RichText::new(tr("自建服务器账号 — 当前版本不会联网。", "Self-hosted server account. This version never goes online."))
+                                .color(palette().muted)
                                 .size(12.5),
                         );
                         ui.add_space(12.0);
@@ -1291,7 +1408,7 @@ pub fn show_settings_viewport(ctx: &egui::Context, store: &SqliteStore, state: &
                             .num_columns(2)
                             .spacing([12.0, 10.0])
                             .show(ui, |ui| {
-                                ui.label("服务器地址");
+                                ui.label(tr("服务器地址", "Server"));
                                 changed |= ui
                                     .add(
                                         egui::TextEdit::singleline(&mut state.settings.server_url)
@@ -1302,7 +1419,7 @@ pub fn show_settings_viewport(ctx: &egui::Context, store: &SqliteStore, state: &
                                     .changed();
                                 ui.end_row();
 
-                                ui.label("用户名");
+                                ui.label(tr("用户名", "Username"));
                                 changed |= ui
                                     .add(
                                         egui::TextEdit::singleline(&mut state.settings.username)
@@ -1312,7 +1429,7 @@ pub fn show_settings_viewport(ctx: &egui::Context, store: &SqliteStore, state: &
                                     .changed();
                                 ui.end_row();
 
-                                ui.label("密码");
+                                ui.label(tr("密码", "Password"));
                                 changed |= ui
                                     .add(
                                         egui::TextEdit::singleline(&mut state.settings.password)
@@ -1323,10 +1440,10 @@ pub fn show_settings_viewport(ctx: &egui::Context, store: &SqliteStore, state: &
                                     .changed();
                                 ui.end_row();
 
-                                ui.label("设备 ID");
+                                ui.label(tr("设备 ID", "Device ID"));
                                 ui.label(
                                     RichText::new(state.settings.device_id.to_string())
-                                        .color(MUTED)
+                                        .color(palette().muted)
                                         .size(12.0),
                                 );
                                 ui.end_row();
@@ -1341,39 +1458,67 @@ pub fn show_settings_viewport(ctx: &egui::Context, store: &SqliteStore, state: &
                             if ui
                                 .add_enabled(
                                     state.settings_dirty,
-                                    egui::Button::new("保存设置").min_size(Vec2::new(88.0, 28.0)),
+                                    egui::Button::new(tr("保存设置", "Save")).min_size(Vec2::new(88.0, 28.0)),
                                 )
                                 .clicked()
                             {
                                 match store.save_settings(&state.settings) {
                                     Ok(()) => {
                                         state.settings_dirty = false;
-                                        state.status = Some("设置已保存".into());
+                                        state.status = Some(tr("设置已保存", "Settings saved").into());
                                     }
-                                    Err(e) => state.status = Some(format!("保存失败: {e}")),
+                                    Err(e) => state.status = Some(format!("{}: {e}", tr("保存失败", "Save failed"))),
                                 }
                             }
                             if let Some(status) = &state.status {
-                                ui.label(RichText::new(status).color(MUTED));
+                                ui.label(RichText::new(status).color(palette().muted));
                             }
                         });
                     }
                     SettingsTab::About => {
-                        ui.label(RichText::new("Rustick").font(theme::bold(20.0)));
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(format!("版本 {}", env!("CARGO_PKG_VERSION")))
-                                .size(14.0)
-                                .color(INK),
-                        );
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new("跨平台桌面便签，本地保存，支持 Markdown 与图片附件。")
-                                .color(MUTED)
+                        let icon = state.about_icon.get_or_insert_with(|| {
+                            // rustick-app/src/tray.rs app_icon_rgba
+                            let (rgba, width, height) = crate::tray::app_icon_rgba();
+                            let size = [width as usize, height as usize];
+                            ui.ctx().load_texture(
+                                "about-icon",
+                                egui::ColorImage::from_rgba_unmultiplied(size, &rgba),
+                                // 原图远大于显示尺寸，不用 mipmap 缩小后边缘会有锯齿。
+                                egui::TextureOptions {
+                                    mipmap_mode: Some(egui::TextureFilter::Linear),
+                                    ..egui::TextureOptions::LINEAR
+                                },
+                            )
+                        });
+                        ui.vertical_centered(|ui| {
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            ui.add_space(8.0);
+                            ui.image((icon.id(), Vec2::splat(96.0)));
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("Rustick").font(theme::bold(20.0)));
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} {}",
+                                    tr("版本", "Version"),
+                                    env!("CARGO_PKG_VERSION")
+                                ))
+                                .color(palette().muted)
+                                .size(12.5),
+                            );
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new(tr(
+                                    "本地保存的桌面便签，支持 Markdown 与图片",
+                                    "Local-first desktop notes with Markdown and images",
+                                ))
                                 .size(13.0),
-                        );
-                        ui.add_space(12.0);
-                        ui.label(RichText::new("许可证  MIT").color(MUTED).size(12.5));
+                            );
+                            ui.label(
+                                RichText::new(tr("MIT 许可证", "MIT License"))
+                                    .color(palette().muted)
+                                    .size(12.0),
+                            );
+                        });
                     }
                 }
             });

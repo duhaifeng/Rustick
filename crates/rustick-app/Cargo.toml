@@ -20,6 +20,10 @@ image = { workspace = true }
 rfd = { workspace = true }
 tray-icon = { workspace = true }
 uuid = { workspace = true }
+sys-locale = "0.3.2"
+fontdb = "0.24.0"
+memmap2 = "0.9.12"
+ttf-parser = "0.25"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"

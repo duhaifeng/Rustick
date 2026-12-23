@@ -160,6 +160,9 @@ impl WindowState {
 pub const DEFAULT_FONT_SIZE: f32 = 15.0;
 pub const MIN_FONT_SIZE: f32 = 12.0;
 pub const MAX_FONT_SIZE: f32 = 20.0;
+pub const DEFAULT_LINE_HEIGHT: f32 = 1.4;
+pub const MIN_LINE_HEIGHT: f32 = 1.0;
+pub const MAX_LINE_HEIGHT: f32 = 2.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -171,6 +174,12 @@ pub struct AppSettings {
     /// Empty means the platform default UI font.
     pub font_family: String,
     pub font_size: f32,
+    /// Note body line height as a multiple of `font_size`.
+    pub line_height: f32,
+    /// `zh` / `en`; empty means follow the system language.
+    pub language: String,
+    /// `light` / `dark`.
+    pub theme: String,
 }
 
 impl Default for AppSettings {
@@ -182,6 +191,9 @@ impl Default for AppSettings {
             password: String::new(),
             font_family: String::new(),
             font_size: DEFAULT_FONT_SIZE,
+            line_height: DEFAULT_LINE_HEIGHT,
+            language: String::new(),
+            theme: "light".into(),
         }
     }
 }
@@ -192,6 +204,13 @@ impl AppSettings {
             self.font_size = DEFAULT_FONT_SIZE;
         }
         self.font_size = self.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+    }
+
+    pub fn clamp_line_height(&mut self) {
+        if !self.line_height.is_finite() {
+            self.line_height = DEFAULT_LINE_HEIGHT;
+        }
+        self.line_height = self.line_height.clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
     }
 }
 
@@ -223,5 +242,28 @@ mod tests {
         n.soft_delete();
         assert!(n.is_deleted());
         assert!(n.revision >= 2);
+    }
+
+    #[test]
+    fn default_line_height_is_1_4() {
+        let settings = AppSettings::default();
+        assert!((settings.line_height - DEFAULT_LINE_HEIGHT).abs() < f32::EPSILON);
+        assert!((DEFAULT_LINE_HEIGHT - 1.4).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn line_height_clamped() {
+        let mut settings = AppSettings::default();
+        settings.line_height = 0.2;
+        settings.clamp_line_height();
+        assert!((settings.line_height - MIN_LINE_HEIGHT).abs() < f32::EPSILON);
+
+        settings.line_height = 3.5;
+        settings.clamp_line_height();
+        assert!((settings.line_height - MAX_LINE_HEIGHT).abs() < f32::EPSILON);
+
+        settings.line_height = f32::NAN;
+        settings.clamp_line_height();
+        assert!((settings.line_height - DEFAULT_LINE_HEIGHT).abs() < f32::EPSILON);
     }
 }

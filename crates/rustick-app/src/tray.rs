@@ -3,6 +3,8 @@ use std::sync::mpsc;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+use crate::i18n::tr;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
     NewNote,
@@ -16,7 +18,7 @@ pub enum TrayCommand {
 }
 
 pub struct TrayHandle {
-    _tray: TrayIcon,
+    tray: TrayIcon,
     /// macOS 屏幕顶部的应用菜单，释放后菜单项会失效。
     #[cfg(target_os = "macos")]
     _app_menu: Menu,
@@ -48,33 +50,13 @@ impl TrayHandle {
 
         let (tx, rx) = mpsc::channel();
 
-        // 托盘菜单和系统菜单栏共用同一组 id，事件在下面统一转换。
-        let new_item = MenuItem::with_id("new", "新建便签", true, None);
-        let show_item = MenuItem::with_id("show", "全部显示", true, None);
-        let hide_item = MenuItem::with_id("hide", "全部隐藏", true, None);
-        let manager_item = MenuItem::with_id("manager", "打开管理器", true, None);
-        let settings_item = MenuItem::with_id("settings", "设置", true, None);
-        let quit_item = MenuItem::with_id("quit", "退出", true, None);
-
-        let menu = Menu::new();
-        let _ = menu.append_items(&[
-            &new_item,
-            &show_item,
-            &hide_item,
-            &PredefinedMenuItem::separator(),
-            &manager_item,
-            &settings_item,
-            &PredefinedMenuItem::separator(),
-            &quit_item,
-        ]);
-
         let icon = match make_icon() {
             Some(icon) => icon,
             None => return None,
         };
 
         let tray = TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
+            .with_menu(Box::new(tray_menu()))
             .with_tooltip("Rustick")
             .with_icon(icon)
             .with_icon_as_template(true)
@@ -124,7 +106,7 @@ impl TrayHandle {
 
         Some((
             Self {
-                _tray: tray,
+                tray,
                 #[cfg(target_os = "macos")]
                 _app_menu: install_app_menu(),
                 cmd_rx: rx,
@@ -140,6 +122,31 @@ impl TrayHandle {
         }
         out
     }
+
+    /// 切换语言后重建托盘菜单和系统菜单栏。
+    pub fn reload_menus(&mut self) {
+        self.tray.set_menu(Some(Box::new(tray_menu())));
+        #[cfg(target_os = "macos")]
+        {
+            self._app_menu = install_app_menu();
+        }
+    }
+}
+
+/// 托盘菜单和系统菜单栏共用同一组 id，事件在 try_create_inner 里统一转换。
+fn tray_menu() -> Menu {
+    let menu = Menu::new();
+    let _ = menu.append_items(&[
+        &MenuItem::with_id("new", tr("新建便签", "New Note"), true, None),
+        &MenuItem::with_id("show", tr("全部显示", "Show All Notes"), true, None),
+        &MenuItem::with_id("hide", tr("全部隐藏", "Hide All Notes"), true, None),
+        &PredefinedMenuItem::separator(),
+        &MenuItem::with_id("manager", tr("打开管理器", "Open Manager"), true, None),
+        &MenuItem::with_id("settings", tr("设置", "Settings"), true, None),
+        &PredefinedMenuItem::separator(),
+        &MenuItem::with_id("quit", tr("退出", "Quit"), true, None),
+    ]);
+    menu
 }
 
 /// 替换 winit 的默认菜单，显示在屏幕顶部的系统菜单栏。
@@ -160,23 +167,23 @@ fn install_app_menu() -> Menu {
     };
     let app = Submenu::new("Rustick", true);
     let _ = app.append_items(&[
-        &PredefinedMenuItem::about(Some("关于 Rustick"), Some(about)),
+        &PredefinedMenuItem::about(Some(tr("关于 Rustick", "About Rustick")), Some(about)),
         &PredefinedMenuItem::separator(),
-        &MenuItem::with_id("settings", "设置…", true, key(Code::Comma)),
+        &MenuItem::with_id("settings", tr("设置…", "Settings…"), true, key(Code::Comma)),
         &PredefinedMenuItem::separator(),
-        &PredefinedMenuItem::hide(Some("隐藏 Rustick")),
-        &PredefinedMenuItem::hide_others(Some("隐藏其他")),
-        &PredefinedMenuItem::show_all(Some("全部显示")),
+        &PredefinedMenuItem::hide(Some(tr("隐藏 Rustick", "Hide Rustick"))),
+        &PredefinedMenuItem::hide_others(Some(tr("隐藏其他", "Hide Others"))),
+        &PredefinedMenuItem::show_all(Some(tr("全部显示", "Show All"))),
         &PredefinedMenuItem::separator(),
         // 不用系统自带的退出项，要先保存未写入的便签。
-        &MenuItem::with_id("quit", "退出 Rustick", true, key(Code::KeyQ)),
+        &MenuItem::with_id("quit", tr("退出 Rustick", "Quit Rustick"), true, key(Code::KeyQ)),
     ]);
-    let file = Submenu::new("文件", true);
+    let file = Submenu::new(tr("文件", "File"), true);
     let _ = file.append_items(&[
-        &MenuItem::with_id("new", "新建便签", true, key(Code::KeyN)),
+        &MenuItem::with_id("new", tr("新建便签", "New Note"), true, key(Code::KeyN)),
         &PredefinedMenuItem::separator(),
-        &MenuItem::with_id("import", "导入便签…", true, None),
-        &MenuItem::with_id("export", "导出便签…", true, None),
+        &MenuItem::with_id("import", tr("导入便签…", "Import Notes…"), true, None),
+        &MenuItem::with_id("export", tr("导出便签…", "Export Notes…"), true, None),
     ]);
     let menu = Menu::new();
     let _ = menu.append_items(&[&app, &file]);

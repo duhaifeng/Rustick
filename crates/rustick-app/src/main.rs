@@ -1,4 +1,5 @@
 mod app;
+mod i18n;
 mod manager;
 mod sticky;
 mod theme;

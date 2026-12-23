@@ -104,6 +104,11 @@ cat > "$app/Contents/Info.plist" <<EOF
   <string>dev.rustick.notes</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
+  <key>CFBundleLocalizations</key>
+  <array>
+    <string>zh-Hans</string>
+    <string>en</string>
+  </array>
   <key>CFBundleName</key>
   <string>Rustick</string>
   <key>CFBundlePackageType</key>

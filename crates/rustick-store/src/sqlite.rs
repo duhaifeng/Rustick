@@ -105,7 +105,10 @@ impl SqliteStore {
                 username TEXT NOT NULL,
                 password TEXT NOT NULL,
                 font_family TEXT NOT NULL DEFAULT '',
-                font_size REAL NOT NULL DEFAULT 15
+                font_size REAL NOT NULL DEFAULT 15,
+                line_height REAL NOT NULL DEFAULT 1.4,
+                language TEXT NOT NULL DEFAULT '',
+                theme TEXT NOT NULL DEFAULT 'light'
             );
 
             CREATE TABLE IF NOT EXISTS groups (
@@ -143,10 +146,16 @@ impl SqliteStore {
             .map_err(|e| StoreError::Database(e.to_string()))?;
         let mut has_font_family = false;
         let mut has_font_size = false;
+        let mut has_line_height = false;
+        let mut has_language = false;
+        let mut has_theme = false;
         for col in setting_cols {
             match col.map_err(|e| StoreError::Database(e.to_string()))?.as_str() {
                 "font_family" => has_font_family = true,
                 "font_size" => has_font_size = true,
+                "line_height" => has_line_height = true,
+                "language" => has_language = true,
+                "theme" => has_theme = true,
                 _ => {}
             }
         }
@@ -161,6 +170,27 @@ impl SqliteStore {
         if !has_font_size {
             conn.execute(
                 "ALTER TABLE settings ADD COLUMN font_size REAL NOT NULL DEFAULT 15",
+                [],
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        }
+        if !has_line_height {
+            conn.execute(
+                "ALTER TABLE settings ADD COLUMN line_height REAL NOT NULL DEFAULT 1.4",
+                [],
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        }
+        if !has_language {
+            conn.execute(
+                "ALTER TABLE settings ADD COLUMN language TEXT NOT NULL DEFAULT ''",
+                [],
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        }
+        if !has_theme {
+            conn.execute(
+                "ALTER TABLE settings ADD COLUMN theme TEXT NOT NULL DEFAULT 'light'",
                 [],
             )
             .map_err(|e| StoreError::Database(e.to_string()))?;
@@ -758,7 +788,7 @@ impl NoteStore for SqliteStore {
             .lock()
             .map_err(|e| StoreError::Database(e.to_string()))?;
         conn.query_row(
-            "SELECT device_id, server_url, username, password, font_family, font_size FROM settings WHERE id = 1",
+            "SELECT device_id, server_url, username, password, font_family, font_size, language, line_height, theme FROM settings WHERE id = 1",
             [],
             |row| {
                 let mut settings = AppSettings {
@@ -773,8 +803,12 @@ impl NoteStore for SqliteStore {
                     password: row.get(3)?,
                     font_family: row.get(4)?,
                     font_size: row.get(5)?,
+                    language: row.get(6)?,
+                    line_height: row.get(7)?,
+                    theme: row.get(8)?,
                 };
                 settings.clamp_font_size();
+                settings.clamp_line_height();
                 Ok(settings)
             },
         )
@@ -784,12 +818,13 @@ impl NoteStore for SqliteStore {
     fn save_settings(&self, settings: &AppSettings) -> Result<(), StoreError> {
         let mut settings = settings.clone();
         settings.clamp_font_size();
+        settings.clamp_line_height();
         let conn = self
             .conn
             .lock()
             .map_err(|e| StoreError::Database(e.to_string()))?;
         conn.execute(
-            "UPDATE settings SET device_id=?1, server_url=?2, username=?3, password=?4, font_family=?5, font_size=?6 WHERE id=1",
+            "UPDATE settings SET device_id=?1, server_url=?2, username=?3, password=?4, font_family=?5, font_size=?6, language=?7, line_height=?8, theme=?9 WHERE id=1",
             params![
                 settings.device_id.to_string(),
                 settings.server_url,
@@ -797,6 +832,9 @@ impl NoteStore for SqliteStore {
                 settings.password,
                 settings.font_family,
                 settings.font_size,
+                settings.language,
+                settings.line_height,
+                settings.theme,
             ],
         )
         .map_err(|e| StoreError::Database(e.to_string()))?;

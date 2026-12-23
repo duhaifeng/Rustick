@@ -14,6 +14,7 @@ use rustick_store::SqliteStore;
 use uuid::Uuid;
 
 use crate::app::AppAction;
+use crate::i18n::tr;
 
 pub struct StickyUiState {
     pub note: Note,
@@ -153,7 +154,7 @@ pub fn show_sticky_viewport(
     let id = state.note.id;
     let viewport_id = ViewportId::from_hash_of(("sticky", id));
     let title = if state.note.title.trim().is_empty() {
-        "便签".to_string()
+        tr("便签", "Note").to_string()
     } else {
         state.note.title.clone()
     };
@@ -213,6 +214,8 @@ pub fn show_sticky_viewport(
             .corner_radius(CornerRadius::same(12))
             .inner_margin(Margin::ZERO);
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+            // 便签始终是纸色，光标、选区、滚动条固定用浅色样式，不随界面主题变。
+            ui.set_style(ctx.style_of(egui::Theme::Light));
             let (bar_rect, bar_resp) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), bar_h), Sense::click());
             ui.painter().rect_filled(
@@ -260,7 +263,7 @@ pub fn show_sticky_viewport(
                 ui.spacing_mut().item_spacing.x = 2.0;
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(6.0);
-                    if tool_button(ui, ToolIcon::Close, ink, "关闭窗口（不删除）").clicked()
+                    if tool_button(ui, ToolIcon::Close, ink, tr("关闭窗口（不删除）", "Close window (keeps the note)")).clicked()
                     {
                         close_requested = true;
                     }
@@ -269,7 +272,7 @@ pub fn show_sticky_viewport(
                     } else {
                         ToolIcon::Collapse
                     };
-                    if tool_button(ui, fold_icon, ink, "折叠 / 展开").clicked() {
+                    if tool_button(ui, fold_icon, ink, tr("折叠 / 展开", "Collapse / Expand")).clicked() {
                         toggle_collapsed(ctx, state, bar_h);
                     }
                     let pin_icon = if state.note.pinned {
@@ -277,7 +280,7 @@ pub fn show_sticky_viewport(
                     } else {
                         ToolIcon::PinOff
                     };
-                    if tool_button(ui, pin_icon, ink, "置顶").clicked() {
+                    if tool_button(ui, pin_icon, ink, tr("置顶", "Always on top")).clicked() {
                         state.note.pinned = !state.note.pinned;
                         mark_dirty(state);
                         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if state.note.pinned {
@@ -286,7 +289,7 @@ pub fn show_sticky_viewport(
                             egui::WindowLevel::Normal
                         }));
                     }
-                    let menu_resp = tool_button(ui, ToolIcon::More, ink, "插入、透明度、删除");
+                    let menu_resp = tool_button(ui, ToolIcon::More, ink, tr("插入、透明度、删除", "Insert, opacity, delete"));
                     if menu_resp.clicked() {
                         state.tools_open = !state.tools_open;
                         if state.tools_open {
@@ -318,7 +321,7 @@ pub fn show_sticky_viewport(
                                 state.picker_hsva = Hsva::from_srgb([r, g, b]);
                             }
                         }
-                        swatch_resp.on_hover_text("颜色");
+                        swatch_resp.on_hover_text(tr("颜色", "Color"));
                         color_anchor = Some(swatch);
                         ui.add_space(4.0);
                         show_title(ui, state, ink);
@@ -457,7 +460,7 @@ fn show_title(ui: &mut Ui, state: &mut StickyUiState, ink: Color32) {
     if !state.title_editing {
         let empty = state.note.title.trim().is_empty();
         let text = if empty {
-            "标题"
+            tr("标题", "Title")
         } else {
             state.note.title.as_str()
         };
@@ -489,7 +492,7 @@ fn show_title(ui: &mut Ui, state: &mut StickyUiState, ink: Color32) {
                 .font(crate::theme::bold(13.5))
                 .horizontal_align(egui::Align::Center)
                 .text_color(ink)
-                .hint_text("标题"),
+                .hint_text(tr("标题", "Title")),
         );
         if resp.has_focus() {
             state.title_focus_seen = true;
@@ -576,7 +579,7 @@ fn show_color_popup(
                     ui.style_mut().visuals = egui::Visuals::light();
                     ui.style_mut().visuals.override_text_color = Some(ink);
                     ui.spacing_mut().slider_width = 168.0;
-                    ui.label(RichText::new("颜色").color(ink).size(13.0));
+                    ui.label(RichText::new(tr("颜色", "Color")).color(ink).size(13.0));
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
@@ -779,7 +782,7 @@ fn show_tools_popup(
                     ui.set_min_width(200.0);
                     ui.set_max_width(220.0);
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    if menu_row(ui, "插入图片", ink, false).clicked() {
+                    if menu_row(ui, tr("插入图片", "Insert Image"), ink, false).clicked() {
                         state.tools_open = false;
                         if state.image_pick_rx.is_none() {
                             let (tx, rx) = mpsc::channel();
@@ -787,34 +790,34 @@ fn show_tools_popup(
                             // 对话框会堵住调用线程。放在后台，Wayland 事件循环才能继续转。
                             std::thread::spawn(move || {
                                 let path = rfd::FileDialog::new()
-                                    .set_title("插入图片")
-                                    .add_filter("图片", &["png", "jpg", "jpeg", "gif", "webp"])
+                                    .set_title(tr("插入图片", "Insert Image"))
+                                    .add_filter(tr("图片", "Images"), &["png", "jpg", "jpeg", "gif", "webp"])
                                     .pick_file();
                                 let _ = tx.send(path);
                             });
                             ctx.request_repaint_after(Duration::from_millis(50));
                         }
                     }
-                    if menu_row(ui, "加粗", ink, false).clicked() {
+                    if menu_row(ui, tr("加粗", "Bold"), ink, false).clicked() {
                         wrap_selection_or_insert(&mut state.note.body, "**", "**");
                         mark_dirty(state);
                         state.tools_open = false;
                     }
-                    if menu_row(ui, "列表", ink, false).clicked() {
+                    if menu_row(ui, tr("列表", "List"), ink, false).clicked() {
                         state.note.body.push_str("\n- ");
                         mark_dirty(state);
                         state.tools_open = false;
                     }
                     menu_rule(ui);
                     ui.add_space(2.0);
-                    ui.label(RichText::new("透明度").color(ink).size(13.0));
+                    ui.label(RichText::new(tr("透明度", "Opacity")).color(ink).size(13.0));
                     if opacity_slider(ui, &mut state.note.opacity, ink) {
                         let o = state.note.opacity;
                         state.note.set_opacity(o);
                         mark_dirty(state);
                     }
                     menu_rule(ui);
-                    if menu_row(ui, "删除便签", Color32::from_rgb(176, 42, 42), true).clicked()
+                    if menu_row(ui, tr("删除便签", "Delete Note"), Color32::from_rgb(176, 42, 42), true).clicked()
                     {
                         actions.push(AppAction::DeleteNote(id));
                         state.tools_open = false;
@@ -1045,12 +1048,12 @@ fn sync_geometry(ctx: &egui::Context, state: &mut StickyUiState, bar_h: f32) {
 
 fn color_label(color: NoteColor) -> &'static str {
     match color {
-        NoteColor::Yellow => "黄色",
-        NoteColor::Blue => "蓝色",
-        NoteColor::Pink => "粉色",
-        NoteColor::Green => "绿色",
-        NoteColor::Gray => "灰色",
-        NoteColor::Custom(_, _, _) => "自定义",
+        NoteColor::Yellow => tr("黄色", "Yellow"),
+        NoteColor::Blue => tr("蓝色", "Blue"),
+        NoteColor::Pink => tr("粉色", "Pink"),
+        NoteColor::Green => tr("绿色", "Green"),
+        NoteColor::Gray => tr("灰色", "Gray"),
+        NoteColor::Custom(_, _, _) => tr("自定义", "Custom"),
     }
 }
 
@@ -1080,7 +1083,7 @@ pub fn flush_note(store: &SqliteStore, state: &mut StickyUiState) {
             state.error = None;
             flush_geometry(store, state);
         }
-        Err(e) => state.error = Some(format!("保存失败: {e}")),
+        Err(e) => state.error = Some(format!("{}: {e}", tr("保存失败", "Save failed"))),
     }
 }
 
@@ -1094,7 +1097,7 @@ pub fn flush_geometry(store: &SqliteStore, state: &mut StickyUiState) {
 
 fn wrap_selection_or_insert(body: &mut String, left: &str, right: &str) {
     body.push_str(left);
-    body.push_str("文本");
+    body.push_str(tr("文本", "text"));
     body.push_str(right);
 }
 
@@ -1384,7 +1387,11 @@ fn show_note_body(
                         if only_text {
                             edit = edit.min_size(Vec2::new(ui.available_width(), body_h));
                         }
-                        let resp = ui.add(edit);
+                        // rustick-app/src/theme.rs layout_note
+                        let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
+                            crate::theme::layout_note(ui, text, wrap_width, ink)
+                        };
+                        let resp = ui.add(edit.layouter(&mut layouter));
                         if resp.changed() {
                             parts[index] = BodyPart::Text(text.clone());
                             body_changed = true;
@@ -1447,25 +1454,25 @@ fn show_note_body(
                                         .corner_radius(CornerRadius::same(8))
                                         .sense(Sense::click()),
                                     )
-                                    .on_hover_text("单击查看原图");
+                                    .on_hover_text(tr("单击查看原图", "Click to view full size"));
                                 if image.clicked() {
                                     state.preview.open(id);
                                 }
                             } else if state.image_failed.contains(&id) {
                                 ui.label(
-                                    RichText::new("无法显示这张图片")
+                                    RichText::new(tr("无法显示这张图片", "Can't display this image"))
                                         .color(Color32::from_rgb(160, 30, 30))
                                         .size(13.0),
                                 );
                             } else {
-                                ui.label(RichText::new("正在载入图片").color(ink).size(13.0));
+                                ui.label(RichText::new(tr("正在载入图片", "Loading image")).color(ink).size(13.0));
                             }
                             if ui
                                 .add_sized(
                                     Vec2::splat(28.0),
                                     egui::Button::new(RichText::new("×").size(18.0).color(ink)).frame(false),
                                 )
-                                .on_hover_text("删除图片")
+                                .on_hover_text(tr("删除图片", "Remove image"))
                                 .clicked()
                             {
                                 delete_id = Some(id);
@@ -1550,7 +1557,7 @@ pub fn show_image_preview(
     ctx.show_viewport_immediate(
         ViewportId::from_hash_of("rustick-image-preview"),
         ViewportBuilder::default()
-            .with_title("图片预览")
+            .with_title(tr("图片预览", "Image Preview"))
             .with_decorations(false)
             .with_transparent(true)
             .with_always_on_top()
@@ -1603,7 +1610,7 @@ pub fn show_image_preview(
                 } else if preview.failed {
                     ui.centered_and_justified(|ui| {
                         ui.label(
-                            RichText::new("无法显示原图")
+                            RichText::new(tr("无法显示原图", "Can't display the image"))
                                 .color(Color32::WHITE)
                                 .size(16.0),
                         );
@@ -1611,7 +1618,7 @@ pub fn show_image_preview(
                 } else {
                     ui.centered_and_justified(|ui| {
                         ui.label(
-                            RichText::new("正在载入原图")
+                            RichText::new(tr("正在载入原图", "Loading image"))
                                 .color(Color32::WHITE)
                                 .size(16.0),
                         );

@@ -107,11 +107,16 @@ fn smoke_settings_placeholder_roundtrip() {
     let (_dir, store) = open_tmp();
     let mut s = store.get_settings().unwrap();
     assert!(!s.device_id.is_nil());
+    assert!((s.line_height - 1.4).abs() < f32::EPSILON);
     s.server_url = "https://sync.example.com".into();
     s.username = "alice".into();
     s.password = "secret".into();
     s.font_family = "songti-sc".into();
     s.font_size = 17.0;
+    s.language = "en".into();
+    s.line_height = 1.8;
+    assert_eq!(s.theme, "light");
+    s.theme = "dark".into();
     store.save_settings(&s).unwrap();
 
     let loaded = store.get_settings().unwrap();
@@ -120,10 +125,29 @@ fn smoke_settings_placeholder_roundtrip() {
     assert_eq!(loaded.password, "secret");
     assert_eq!(loaded.device_id, s.device_id);
     assert_eq!(loaded.font_family, "songti-sc");
+    assert_eq!(loaded.language, "en");
+    assert_eq!(loaded.theme, "dark");
     assert!((loaded.font_size - 17.0).abs() < f32::EPSILON);
+    assert!((loaded.line_height - 1.8).abs() < f32::EPSILON);
 
     // Keep AppSettings constructible for manager UI
     let _ = AppSettings::default();
+}
+
+#[test]
+fn smoke_old_settings_table_gets_light_theme() {
+    let (dir, store) = open_tmp();
+    let device_id = store.get_settings().unwrap().device_id;
+    drop(store);
+    let path = dir.path().join("rustick.db");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("ALTER TABLE settings DROP COLUMN theme", [])
+        .unwrap();
+
+    let loaded = SqliteStore::open(&path).unwrap().get_settings().unwrap();
+    assert_eq!(loaded.theme, "light");
+    assert_eq!(loaded.device_id, device_id);
 }
 
 #[test]

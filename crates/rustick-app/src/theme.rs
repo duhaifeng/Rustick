@@ -1,36 +1,91 @@
 //! 全局外观：字体、配色与控件样式。界面里的颜色都从这里取，避免各处写死后互相打架。
 
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use egui::{Color32, CornerRadius, FontData, FontFamily, FontId, FontTweak, Stroke, TextStyle, Theme};
-use rustick_core::AppSettings;
+use egui::{
+    Color32, CornerRadius, FontData, FontFamily, FontId, FontTweak, Galley, Stroke, SystemTheme,
+    TextStyle, Theme, Ui,
+};
+use rustick_core::{AppSettings, DEFAULT_LINE_HEIGHT};
 
-/// 侧栏与窗口底色：暖白。
-pub const BG: Color32 = Color32::from_rgb(0xF5, 0xF2, 0xEB);
-pub const SURFACE: Color32 = Color32::from_rgb(0xFF, 0xFE, 0xFB);
-pub const HOVER: Color32 = Color32::from_rgb(0xEB, 0xE6, 0xDB);
-pub const BORDER: Color32 = Color32::from_rgb(0xDD, 0xD7, 0xCA);
-pub const INK: Color32 = Color32::from_rgb(0x33, 0x2F, 0x28);
-pub const MUTED: Color32 = Color32::from_rgb(0x78, 0x71, 0x64);
+use crate::i18n::tr;
+
+/// 随主题变化的界面颜色，用 `palette()` 取当前主题的一套。
+pub struct Palette {
+    /// 侧栏与窗口底色。
+    pub bg: Color32,
+    pub surface: Color32,
+    pub hover: Color32,
+    pub border: Color32,
+    pub ink: Color32,
+    pub muted: Color32,
+    /// 强调色用作文字、图标、描边时的版本，保证在底色上看得清。
+    pub accent_deep: Color32,
+    pub danger: Color32,
+    /// 系统标题栏按钮的外观，要和界面一致，否则失焦时看不见。
+    pub window: SystemTheme,
+}
+
+static LIGHT: Palette = Palette {
+    bg: Color32::from_rgb(0xF5, 0xF2, 0xEB),
+    surface: Color32::from_rgb(0xFF, 0xFE, 0xFB),
+    hover: Color32::from_rgb(0xEB, 0xE6, 0xDB),
+    border: Color32::from_rgb(0xDD, 0xD7, 0xCA),
+    ink: Color32::from_rgb(0x33, 0x2F, 0x28),
+    muted: Color32::from_rgb(0x78, 0x71, 0x64),
+    accent_deep: Color32::from_rgb(0xB0, 0x74, 0x14),
+    danger: Color32::from_rgb(0xC2, 0x48, 0x42),
+    window: SystemTheme::Light,
+};
+
+static DARK: Palette = Palette {
+    bg: Color32::from_rgb(0x23, 0x21, 0x1D),
+    surface: Color32::from_rgb(0x2D, 0x2A, 0x26),
+    hover: Color32::from_rgb(0x38, 0x34, 0x2E),
+    border: Color32::from_rgb(0x4A, 0x45, 0x3C),
+    ink: Color32::from_rgb(0xEB, 0xE5, 0xD8),
+    muted: Color32::from_rgb(0xA3, 0x9B, 0x8B),
+    accent_deep: Color32::from_rgb(0xE8, 0xB0, 0x4E),
+    danger: Color32::from_rgb(0xE5, 0x73, 0x6B),
+    window: SystemTheme::Dark,
+};
+
+static IS_DARK: AtomicBool = AtomicBool::new(false);
+
+pub fn palette() -> &'static Palette {
+    if IS_DARK.load(Ordering::Relaxed) {
+        &DARK
+    } else {
+        &LIGHT
+    }
+}
+
+/// 强调色做底色，两种主题相同；上面的文字固定用深色。
 pub const ACCENT: Color32 = Color32::from_rgb(0xF0, 0xB4, 0x4C);
-/// 强调色用作文字、图标、描边时的深色版本，保证在浅底上看得清。
-pub const ACCENT_DEEP: Color32 = Color32::from_rgb(0xB0, 0x74, 0x14);
-pub const DANGER: Color32 = Color32::from_rgb(0xC2, 0x48, 0x42);
+pub const ON_ACCENT: Color32 = Color32::from_rgb(0x33, 0x2F, 0x28);
 
 /// macOS 的内容铺到标题栏下面，顶部要给红绿灯按钮留出高度。
 pub const TITLEBAR_H: f32 = if cfg!(target_os = "macos") { 28.0 } else { 0.0 };
 /// 窗口内菜单条高度；macOS 用系统菜单栏，不显示它。
 pub const MENU_BAR_H: f32 = 32.0;
 
-#[derive(Clone, Copy)]
-pub struct UiFont {
-    pub id: &'static str,
-    pub label: &'static str,
-    path: &'static str,
-    regular: u32,
-    bold: u32,
+/// 字体文件里的一个字面。
+struct FontFace {
+    path: PathBuf,
+    index: u32,
     y_offset: f32,
+}
+
+/// 设置里可选的一款字体。
+pub struct UiFont {
+    /// 英文家族名，写入 `AppSettings::font_family`。
+    pub id: String,
+    zh_name: String,
+    regular: FontFace,
+    bold: FontFace,
 }
 
 pub fn bold(size: f32) -> FontId {
@@ -40,6 +95,34 @@ pub fn bold(size: f32) -> FontId {
 /// 便签正文的字体样式，字号跟随设置。
 pub fn note_text() -> TextStyle {
     TextStyle::Name("note".into())
+}
+
+fn note_line_scale() -> &'static Mutex<f32> {
+    static SCALE: OnceLock<Mutex<f32>> = OnceLock::new();
+    SCALE.get_or_init(|| Mutex::new(DEFAULT_LINE_HEIGHT))
+}
+
+fn current_line_scale() -> f32 {
+    note_line_scale()
+        .lock()
+        .map(|scale| *scale)
+        .unwrap_or(DEFAULT_LINE_HEIGHT)
+}
+
+/// 当前正文字号对应的行高，单位是点。
+pub fn note_line_height(font_size: f32) -> f32 {
+    font_size * current_line_scale()
+}
+
+/// 按设置中的行距倍数排版便签正文。
+pub fn layout_note(ui: &Ui, text: &str, wrap_width: f32, color: Color32) -> Arc<Galley> {
+    let font_id = note_text().resolve(ui.style());
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font_id.clone(), color, wrap_width);
+    let line_height = note_line_height(font_id.size);
+    for section in &mut job.sections {
+        section.format.line_height = Some(line_height);
+    }
+    ui.fonts(|fonts| fonts.layout_job(job))
 }
 
 /// 内容铺到标题栏下面后，系统不再处理那一条的拖动，由界面自己发起。
@@ -56,146 +139,144 @@ pub fn titlebar_drag(ui: &egui::Ui) {
     }
 }
 
-fn catalog() -> &'static [UiFont] {
-    &[
-        #[cfg(target_os = "macos")]
-        UiFont {
-            id: "hiragino-sans-gb",
-            label: "冬青黑体",
-            path: "/System/Library/Fonts/Hiragino Sans GB.ttc",
-            regular: 0,
-            bold: 2,
-            y_offset: 0.18,
-        },
-        #[cfg(target_os = "macos")]
-        UiFont {
-            id: "stheiti-medium",
-            label: "黑体-简",
-            path: "/System/Library/Fonts/STHeiti Medium.ttc",
-            regular: 1,
-            bold: 1,
-            y_offset: 0.0,
-        },
-        #[cfg(target_os = "macos")]
-        UiFont {
-            id: "stheiti-light",
-            label: "黑体-简 细体",
-            path: "/System/Library/Fonts/STHeiti Light.ttc",
-            regular: 1,
-            bold: 1,
-            y_offset: 0.0,
-        },
-        #[cfg(target_os = "macos")]
-        UiFont {
-            id: "songti-sc",
-            label: "宋体-简",
-            path: "/System/Library/Fonts/Supplemental/Songti.ttc",
-            regular: 6,
-            bold: 1,
-            y_offset: 0.0,
-        },
-        #[cfg(target_os = "macos")]
-        UiFont {
-            id: "arial-unicode",
-            label: "Arial Unicode MS",
-            path: "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-            regular: 0,
-            bold: 0,
-            y_offset: 0.0,
-        },
-        #[cfg(target_os = "linux")]
-        UiFont {
-            id: "noto-sans-cjk",
-            label: "Noto Sans CJK",
-            path: "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            regular: 0,
-            bold: 0,
-            y_offset: 0.0,
-        },
-        #[cfg(target_os = "linux")]
-        UiFont {
-            id: "droid-sans-fallback",
-            label: "Droid Sans Fallback",
-            path: "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
-            regular: 0,
-            bold: 0,
-            y_offset: 0.0,
-        },
-        #[cfg(target_os = "windows")]
-        UiFont {
-            id: "microsoft-yahei",
-            label: "微软雅黑",
-            path: "C:\\Windows\\Fonts\\msyh.ttc",
-            regular: 0,
-            bold: 0,
-            y_offset: 0.0,
-        },
-        #[cfg(target_os = "windows")]
-        UiFont {
-            id: "simsun",
-            label: "宋体",
-            path: "C:\\Windows\\Fonts\\simsun.ttc",
-            regular: 0,
-            bold: 0,
-            y_offset: 0.0,
-        },
-        #[cfg(target_os = "windows")]
-        UiFont {
-            id: "simhei",
-            label: "黑体",
-            path: "C:\\Windows\\Fonts\\simhei.ttf",
-            regular: 0,
-            bold: 0,
-            y_offset: 0.0,
-        },
-    ]
-}
+/// 各平台自带的中文字体：路径、常规和粗体字面、垂直偏移。取第一个存在的作为默认字体。
+const DEFAULT_FONTS: &[(&str, u32, u32, f32)] = &[
+    #[cfg(target_os = "macos")]
+    ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0, 2, 0.18),
+    #[cfg(target_os = "macos")]
+    ("/System/Library/Fonts/STHeiti Medium.ttc", 1, 1, 0.0),
+    #[cfg(target_os = "linux")]
+    ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0, 0, 0.0),
+    #[cfg(target_os = "linux")]
+    ("/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf", 0, 0, 0.0),
+    #[cfg(target_os = "windows")]
+    ("C:\\Windows\\Fonts\\msyh.ttc", 0, 0, 0.0),
+    #[cfg(target_os = "windows")]
+    ("C:\\Windows\\Fonts\\simsun.ttc", 0, 0, 0.0),
+];
 
-fn cached_bytes(path: &'static str) -> Option<&'static [u8]> {
-    static CACHE: OnceLock<Mutex<HashMap<&'static str, &'static [u8]>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut map = cache.lock().ok()?;
+/// 映射字体文件。一个中文字体常有几十 MB，映射后只有用到的部分才占内存。
+fn font_bytes(path: &Path) -> Option<&'static [u8]> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, &'static [u8]>>> = OnceLock::new();
+    let mut map = CACHE.get_or_init(Default::default).lock().ok()?;
     if let Some(bytes) = map.get(path) {
         return Some(*bytes);
     }
-    let bytes: &'static [u8] = Box::leak(std::fs::read(path).ok()?.into_boxed_slice());
-    map.insert(path, bytes);
+    let file = std::fs::File::open(path).ok()?;
+    // SAFETY: 只读映射系统字体文件，程序运行期间不解除映射。
+    let bytes: &'static [u8] = Box::leak(Box::new(unsafe { memmap2::Mmap::map(&file) }.ok()?));
+    map.insert(path.to_owned(), bytes);
     Some(bytes)
 }
 
-/// 本机实际能加载的界面字体。
-pub fn ui_fonts() -> Vec<UiFont> {
-    catalog()
-        .iter()
-        .copied()
-        .filter(|font| std::path::Path::new(font.path).is_file())
-        .collect()
+/// 系统里已安装、能显示中文的字体，按名称排序。首次调用要扫描磁盘，之后用缓存。
+pub fn ui_fonts() -> &'static [UiFont] {
+    static FONTS: OnceLock<Vec<UiFont>> = OnceLock::new();
+    FONTS.get_or_init(|| {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        let mut families: BTreeMap<&str, Vec<&fontdb::FaceInfo>> = BTreeMap::new();
+        for face in db.faces() {
+            // 点号开头的是系统内部字体。
+            if face.style == fontdb::Style::Normal && !face.families[0].0.starts_with('.') {
+                families.entry(&face.families[0].0).or_default().push(face);
+            }
+        }
+        let load = |info: &fontdb::FaceInfo| {
+            let path = match &info.source {
+                fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => path.clone(),
+                fontdb::Source::Binary(_) => return None,
+            };
+            let y_offset = db.with_face_data(info.id, |data, index| {
+                let face = ttf_parser::Face::parse(data, index).ok()?;
+                // 只收录简体字有轮廓的字体；纯点阵或新格式的字体 egui 画不出来。
+                face.glyph_bounding_box(face.glyph_index('签')?)?;
+                let bounds = face.glyph_bounding_box(face.glyph_index('国')?)?;
+                // 各家字体的行框差别很大，按汉字的实际位置把它移到行框正中。
+                let ascent = f32::from(face.ascender());
+                let height = ascent - f32::from(face.descender());
+                let middle = (f32::from(bounds.y_min) + f32::from(bounds.y_max)) / 2.0;
+                Some(((height + f32::from(face.line_gap())) / 2.0 - ascent + middle) / height)
+            })??;
+            Some(FontFace {
+                path,
+                index: info.index,
+                y_offset,
+            })
+        };
+        // 楷体、圆体等把粗体的字重也标成 400，以字面名称的后缀为准。
+        let weight_of = |info: &fontdb::FaceInfo| {
+            match info.post_script_name.rsplit('-').next().unwrap_or_default() {
+                "Light" => 300,
+                "Bold" => 700,
+                "Black" => 900,
+                "W3" => 300,
+                "W5" => 500,
+                "W6" => 600,
+                "W7" => 700,
+                _ => info.weight.0,
+            }
+        };
+        let mut fonts = Vec::new();
+        for (id, faces) in families {
+            let nearest = |weight: u16| {
+                faces
+                    .iter()
+                    .min_by_key(|face| weight_of(face).abs_diff(weight))
+                    .and_then(|face| load(face))
+            };
+            let (Some(regular), Some(bold)) = (nearest(400), nearest(700)) else {
+                continue;
+            };
+            let zh_name = faces[0]
+                .families
+                .iter()
+                .find(|(_, lang)| *lang == fontdb::Language::Chinese_PeoplesRepublicOfChina)
+                .map_or(id, |(name, _)| name);
+            fonts.push(UiFont {
+                id: id.to_owned(),
+                zh_name: zh_name.to_owned(),
+                regular,
+                bold,
+            });
+        }
+        fonts
+    })
 }
 
-pub fn font_label(id: &str) -> &'static str {
-    ui_fonts()
-        .into_iter()
-        .find(|font| font.id == id)
-        .or_else(|| ui_fonts().into_iter().next())
-        .map(|font| font.label)
-        .unwrap_or("系统默认")
-}
-
-fn resolve_font(id: &str) -> Option<UiFont> {
-    let fonts = ui_fonts();
-    fonts
-        .iter()
-        .copied()
-        .find(|font| font.id == id)
-        .or_else(|| fonts.into_iter().next())
+impl UiFont {
+    pub fn label(&self) -> &str {
+        if tr("zh", "en") == "zh" {
+            &self.zh_name
+        } else {
+            &self.id
+        }
+    }
 }
 
 fn install_fonts(ctx: &egui::Context, font_family: &str) {
     let mut fonts = egui::FontDefinitions::default();
     let mut regular: Vec<String> = Vec::new();
     let mut strong: Vec<String> = Vec::new();
+    let add = |fonts: &mut egui::FontDefinitions, name: &str, face: &FontFace, family: &mut Vec<String>| {
+        if let Some(bytes) = font_bytes(&face.path) {
+            let mut data = FontData::from_static(bytes);
+            data.index = face.index;
+            data.tweak.y_offset_factor = face.y_offset;
+            fonts.font_data.insert(name.into(), data.into());
+            family.push(name.into());
+        }
+    };
 
-    // 西文和数字优先用系统 SF；它按行高缩放后偏小，放大到与中文字面匹配。
+    // 选了字体时中西文都用它，缺字再用后面的默认字体补。
+    if !font_family.is_empty() {
+        if let Some(font) = ui_fonts().iter().find(|font| font.id == font_family) {
+            add(&mut fonts, "custom", &font.regular, &mut regular);
+            add(&mut fonts, "custom-bold", &font.bold, &mut strong);
+        }
+    }
+
+    // 默认西文和数字用系统 SF；它按行高缩放后偏小，放大到与中文字面匹配。
     #[cfg(target_os = "macos")]
     if let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFNS.ttf") {
         let data = FontData::from_owned(bytes).tweak(FontTweak {
@@ -206,19 +287,18 @@ fn install_fonts(ctx: &egui::Context, font_family: &str) {
         regular.push("latin".into());
     }
 
-    if let Some(face) = resolve_font(font_family) {
-        if let Some(bytes) = cached_bytes(face.path) {
-            for (name, index, family) in [
-                ("cjk", face.regular, &mut regular),
-                ("cjk-bold", face.bold, &mut strong),
-            ] {
-                let mut data = FontData::from_static(bytes);
-                data.index = index;
-                data.tweak.y_offset_factor = face.y_offset;
-                fonts.font_data.insert(name.into(), data.into());
-                family.push(name.into());
-            }
+    let default_font = DEFAULT_FONTS.iter().find(|font| Path::new(font.0).is_file());
+    if let Some(&(path, index, bold_index, y_offset)) = default_font {
+        for (name, index, family) in [
+            ("cjk", index, &mut regular),
+            ("cjk-bold", bold_index, &mut strong),
+        ] {
+            let path = path.into();
+            add(&mut fonts, name, &FontFace { path, index, y_offset }, family);
         }
+    } else if let Some(font) = ui_fonts().first() {
+        add(&mut fonts, "cjk", &font.regular, &mut regular);
+        add(&mut fonts, "cjk-bold", &font.bold, &mut strong);
     }
 
     let defaults = fonts
@@ -240,42 +320,49 @@ fn install_fonts(ctx: &egui::Context, font_family: &str) {
     ctx.set_fonts(fonts);
 }
 
-fn install_visuals(ctx: &egui::Context) {
-    // 便签本身是浅色纸张，界面固定用浅色，不跟随系统深色模式。
-    let mut visuals = egui::Visuals::light();
-    visuals.panel_fill = BG;
-    visuals.window_fill = SURFACE;
-    visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
-    visuals.extreme_bg_color = SURFACE;
-    visuals.selection.bg_fill = ACCENT.gamma_multiply(0.45);
-    visuals.selection.stroke = Stroke::new(1.5_f32, ACCENT_DEEP);
-    visuals.hyperlink_color = ACCENT_DEEP;
-    let widgets = &mut visuals.widgets;
-    for (widget, fill, border) in [
-        (&mut widgets.noninteractive, BG, BORDER),
-        (&mut widgets.inactive, HOVER, BORDER),
-        (&mut widgets.hovered, BORDER, MUTED),
-        (&mut widgets.active, BORDER, ACCENT_DEEP),
-        (&mut widgets.open, HOVER, BORDER),
-    ] {
-        widget.bg_fill = fill;
-        widget.weak_bg_fill = fill;
-        widget.bg_stroke = Stroke::new(1.0_f32, border);
-        widget.fg_stroke = Stroke::new(1.2_f32, INK);
-        widget.corner_radius = CornerRadius::same(8);
-        widget.expansion = 0.0;
+/// 切换界面主题，`setting` 取自 `AppSettings::theme`，`dark` 以外都按浅色处理。
+/// 两套样式都会装好：便签窗口始终是浅色纸张，固定取 `Theme::Light` 那套。
+pub fn set_theme(ctx: &egui::Context, setting: &str) {
+    let dark = setting == "dark";
+    IS_DARK.store(dark, Ordering::Relaxed);
+    for (theme, colors) in [(Theme::Light, &LIGHT), (Theme::Dark, &DARK)] {
+        let mut visuals = theme.default_visuals();
+        visuals.panel_fill = colors.bg;
+        visuals.window_fill = colors.surface;
+        visuals.window_stroke = Stroke::new(1.0_f32, colors.border);
+        visuals.extreme_bg_color = colors.surface;
+        visuals.selection.bg_fill = ACCENT.gamma_multiply(0.45);
+        visuals.selection.stroke = Stroke::new(1.5_f32, colors.accent_deep);
+        visuals.hyperlink_color = colors.accent_deep;
+        let widgets = &mut visuals.widgets;
+        for (widget, fill, border) in [
+            (&mut widgets.noninteractive, colors.bg, colors.border),
+            (&mut widgets.inactive, colors.hover, colors.border),
+            (&mut widgets.hovered, colors.border, colors.muted),
+            (&mut widgets.active, colors.border, colors.accent_deep),
+            (&mut widgets.open, colors.hover, colors.border),
+        ] {
+            widget.bg_fill = fill;
+            widget.weak_bg_fill = fill;
+            widget.bg_stroke = Stroke::new(1.0_f32, border);
+            widget.fg_stroke = Stroke::new(1.2_f32, colors.ink);
+            widget.corner_radius = CornerRadius::same(8);
+            widget.expansion = 0.0;
+        }
+        ctx.set_visuals_of(theme, visuals);
     }
-    ctx.set_theme(Theme::Light);
-    ctx.set_visuals_of(Theme::Light, visuals);
+    ctx.set_theme(if dark { Theme::Dark } else { Theme::Light });
 }
 
-/// 按设置安装字体、配色和正文字号。
+/// 按设置安装字体、配色、正文字号和行距。
 pub fn apply(ctx: &egui::Context, settings: &AppSettings) {
     let mut settings = settings.clone();
     settings.clamp_font_size();
+    settings.clamp_line_height();
     install_fonts(ctx, &settings.font_family);
-    install_visuals(ctx);
+    set_theme(ctx, &settings.theme);
     set_note_size(ctx, settings.font_size);
+    set_note_line_height(settings.line_height);
 }
 
 /// 只改正文字号，不重新加载字体，拖动滑块时可以每帧调用。
@@ -285,6 +372,13 @@ pub fn set_note_size(ctx: &egui::Context, size: f32) {
             .text_styles
             .insert(note_text(), FontId::proportional(size));
     });
+}
+
+/// 只改正文行距倍数，拖动滑块时可以每帧调用。
+pub fn set_note_line_height(scale: f32) {
+    if let Ok(mut current) = note_line_scale().lock() {
+        *current = scale;
+    }
 }
 
 /// 测试用默认外观。
@@ -311,20 +405,61 @@ mod tests {
     }
 
     #[test]
+    fn larger_line_height_makes_note_taller() {
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                super::set_note_line_height(1.0);
+                let tight = super::layout_note(ui, "第一行\n第二行", 240.0, super::ON_ACCENT);
+                super::set_note_line_height(2.0);
+                let loose = super::layout_note(ui, "第一行\n第二行", 240.0, super::ON_ACCENT);
+                assert!(
+                    loose.size().y > tight.size().y + 1.0,
+                    "loose {} tight {}",
+                    loose.size().y,
+                    tight.size().y
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn theme_switch_keeps_light_style_for_stickies() {
+        let ctx = egui::Context::default();
+        for (setting, theme, colors) in [
+            ("dark", egui::Theme::Dark, &super::DARK),
+            ("light", egui::Theme::Light, &super::LIGHT),
+        ] {
+            super::set_theme(&ctx, setting);
+            assert_eq!(ctx.theme(), theme);
+            assert_eq!(ctx.style().visuals.panel_fill, colors.bg);
+            assert_eq!(
+                ctx.style_of(egui::Theme::Light).visuals.panel_fill,
+                super::LIGHT.bg
+            );
+        }
+    }
+
+    #[test]
     fn listed_ui_fonts_can_render_chinese() {
         let fonts = ui_fonts();
         assert!(!fonts.is_empty(), "expected at least one UI font");
-        for face in fonts {
+        for font in fonts {
             let ctx = egui::Context::default();
-            let mut settings = rustick_core::AppSettings::default();
-            settings.font_family = face.id.into();
+            let settings = rustick_core::AppSettings {
+                font_family: font.id.clone(),
+                ..Default::default()
+            };
             super::apply(&ctx, &settings);
             let _ = ctx.run(egui::RawInput::default(), |_| {});
-            assert!(
-                ctx.fonts(|f| f.has_glyphs(&egui::FontId::proportional(14.0), "便签")),
-                "{} cannot render Chinese",
-                face.label
-            );
+            for id in [egui::FontId::proportional(14.0), bold(14.0)] {
+                assert!(
+                    ctx.fonts(|f| f.has_glyphs(&id, "便签 Rustick 123")),
+                    "{} cannot render Chinese",
+                    font.id
+                );
+            }
         }
     }
 }
