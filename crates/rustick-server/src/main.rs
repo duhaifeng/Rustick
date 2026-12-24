@@ -10,7 +10,7 @@ fn default_data_dir() -> PathBuf {
 }
 
 fn parse_args() -> (SocketAddr, PathBuf) {
-    let mut bind: SocketAddr = "127.0.0.1:8787".parse().expect("bind");
+    let mut bind: SocketAddr = "0.0.0.0:8787".parse().expect("bind");
     let mut data = default_data_dir();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -26,7 +26,7 @@ fn parse_args() -> (SocketAddr, PathBuf) {
                 }
             }
             "--help" | "-h" => {
-                eprintln!("Usage: rustick-server [--bind 127.0.0.1:8787] [--data DIR]");
+                eprintln!("Usage: rustick-server [--bind 0.0.0.0:8787] [--data DIR]");
                 std::process::exit(0);
             }
             other => {

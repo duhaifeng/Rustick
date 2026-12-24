@@ -1,15 +1,20 @@
 mod db;
 
+use std::collections::HashMap;
+use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use tokio::sync::broadcast;
+use tokio_stream::wrappers::ReceiverStream;
 use rustick_core::{
     ApiErrorBody, Attachment, AuthRequest, AuthResponse, ConflictResponse, GroupRecord,
     HealthResponse, Note, PutNoteResponse, StoreError, SyncPullResponse,
@@ -23,6 +28,7 @@ use db::ServerDb;
 #[derive(Clone)]
 pub struct AppState {
     db: Arc<ServerDb>,
+    hubs: Arc<Mutex<HashMap<Uuid, broadcast::Sender<i64>>>>,
 }
 
 pub fn open_db(data_dir: &Path) -> Result<Arc<ServerDb>, StoreError> {
@@ -35,11 +41,16 @@ pub fn app(db: Arc<ServerDb>) -> Router {
         .route("/v1/auth/register", post(register))
         .route("/v1/auth/login", post(login))
         .route("/v1/sync", get(sync_pull))
+        .route("/v1/sync/events", get(sync_events))
         .route("/v1/notes/{id}", put(put_note))
         .route("/v1/groups", put(put_group))
         .route("/v1/attachments/{id}", put(put_attachment).get(get_attachment).delete(delete_attachment))
         .layer(CorsLayer::permissive())
-        .with_state(AppState { db })
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .with_state(AppState {
+            db,
+            hubs: Arc::new(Mutex::new(HashMap::new())),
+        })
 }
 
 pub async fn run(bind: SocketAddr, data_dir: &Path) -> Result<(), StoreError> {
@@ -101,6 +112,42 @@ async fn sync_pull(
     }))
 }
 
+async fn sync_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let user_id = auth_user(&state, &headers)?;
+    let mut rx = {
+        let mut hubs = state.hubs.lock().expect("sync hubs");
+        hubs.entry(user_id)
+            .or_insert_with(|| broadcast::channel(32).0)
+            .subscribe()
+    };
+    let cursor = state.db.current_cursor(user_id)?;
+    let (tx, out) = tokio::sync::mpsc::channel(16);
+    let _ = tx
+        .send(Ok(Event::default().event("cursor").data(cursor.to_string())))
+        .await;
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(next) => {
+                    if tx
+                        .send(Ok(Event::default().event("cursor").data(next.to_string())))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+    Ok(Sse::new(ReceiverStream::new(out)).keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(5))))
+}
+
 async fn put_note(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -122,6 +169,7 @@ async fn put_note(
         )
             .into_response());
     }
+    notify_cursor(&state, user_id, cursor);
     Ok(Json(PutNoteResponse {
         note: stored,
         cursor,
@@ -136,6 +184,7 @@ async fn put_group(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let user_id = auth_user(&state, &headers)?;
     let cursor = state.db.put_group(user_id, &group)?;
+    notify_cursor(&state, user_id, cursor);
     Ok(Json(serde_json::json!({ "cursor": cursor })))
 }
 
@@ -167,6 +216,7 @@ async fn put_attachment(
         created_at,
     };
     let cursor = state.db.put_attachment(user_id, &attachment, &body)?;
+    notify_cursor(&state, user_id, cursor);
     Ok(Json(serde_json::json!({ "cursor": cursor })))
 }
 
@@ -199,7 +249,15 @@ async fn delete_attachment(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let user_id = auth_user(&state, &headers)?;
     let cursor = state.db.delete_attachment(user_id, id)?;
+    notify_cursor(&state, user_id, cursor);
     Ok(Json(serde_json::json!({ "cursor": cursor })))
+}
+
+fn notify_cursor(state: &AppState, user_id: Uuid, cursor: i64) {
+    let hubs = state.hubs.lock().expect("sync hubs");
+    if let Some(tx) = hubs.get(&user_id) {
+        let _ = tx.send(cursor);
+    }
 }
 
 fn auth_user(state: &AppState, headers: &HeaderMap) -> Result<Uuid, ApiError> {

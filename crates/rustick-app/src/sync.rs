@@ -1,9 +1,12 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use rustick_core::AppSettings;
 use rustick_store::SqliteStore;
-use rustick_sync::{disconnect, login, register, sync_once, SyncConfig};
+use rustick_sync::{disconnect, listen_cursors, login, register, sync_once, SyncConfig};
 
 #[derive(Debug, Clone)]
 pub enum SyncCommand {
@@ -15,10 +18,31 @@ pub enum SyncCommand {
 
 #[derive(Debug, Clone)]
 pub enum SyncEvent {
-    Connected { message: String },
+    Connected {
+        message: String,
+        pulled: usize,
+        conflicts: usize,
+    },
     Disconnected,
-    Synced { message: String },
+    Synced {
+        message: String,
+        pulled: usize,
+        conflicts: usize,
+    },
     Failed { message: String },
+}
+
+#[derive(Debug, Clone)]
+pub enum LiveEvent {
+    Online,
+    Reconnecting,
+    Cursor(i64),
+}
+
+pub struct LiveWatch {
+    rx: Receiver<LiveEvent>,
+    stop: Arc<AtomicBool>,
+    key: String,
 }
 
 pub struct SyncWorker {
@@ -40,6 +64,71 @@ impl SyncWorker {
             Ok(event) => Some(event),
             Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => None,
         }
+    }
+}
+
+impl LiveWatch {
+    pub fn start(config: SyncConfig) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let key = format!("{}:{}", config.server_url, config.token);
+        thread::spawn(move || {
+            let mut delay = 1u64;
+            while !stop_flag.load(Ordering::Relaxed) {
+                let _ = tx.send(LiveEvent::Reconnecting);
+                let mut saw_cursor = false;
+                // rustick-sync/src/lib.rs listen_cursors
+                let result = listen_cursors(
+                    &config,
+                    |cursor| {
+                        if stop_flag.load(Ordering::Relaxed) {
+                            return false;
+                        }
+                        if !saw_cursor {
+                            saw_cursor = true;
+                            let _ = tx.send(LiveEvent::Online);
+                        }
+                        tx.send(LiveEvent::Cursor(cursor)).is_ok()
+                    },
+                    || !stop_flag.load(Ordering::Relaxed),
+                );
+                if stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let _ = result;
+                let _ = tx.send(LiveEvent::Reconnecting);
+                for _ in 0..delay.saturating_mul(10) {
+                    if stop_flag.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                delay = (delay.saturating_mul(2)).min(30);
+            }
+        });
+        Self { rx, stop, key }
+    }
+
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub fn poll(&self) -> Option<LiveEvent> {
+        match self.rx.try_recv() {
+            Ok(event) => Some(event),
+            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => None,
+        }
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for LiveWatch {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -129,6 +218,8 @@ fn run_command(db_path: &std::path::Path, settings: &AppSettings, command: SyncC
                                 "pulled {}, pushed {}, conflicts {}",
                                 report.pulled, report.pushed, report.conflicts
                             ),
+                            pulled: report.pulled,
+                            conflicts: report.conflicts,
                         }
                     } else {
                         SyncEvent::Connected {
@@ -136,6 +227,8 @@ fn run_command(db_path: &std::path::Path, settings: &AppSettings, command: SyncC
                                 "pulled {}, pushed {}, conflicts {}",
                                 report.pulled, report.pushed, report.conflicts
                             ),
+                            pulled: report.pulled,
+                            conflicts: report.conflicts,
                         }
                     }
                 }

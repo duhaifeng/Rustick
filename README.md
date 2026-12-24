@@ -24,9 +24,10 @@ sudo apt-get install build-essential pkg-config libgtk-3-dev libayatana-appindic
 ```bash
 cargo test --workspace --locked
 ./restart.sh                 # 调试构建并启动
-cargo run -p rustick-server -- --bind 127.0.0.1:8787   # 自建同步服务
+./restart_server.sh          # 后台启动自建同步服务（默认 0.0.0.0:8787，日志 target/rustick-server.log）
 RUSTICK_DATA_DIR=/tmp/rustick-a ./target/debug/rustick   # 独立数据目录，便于本机多开
 ./restart.sh --release       # 发布构建并启动
+./restart_server.sh --release
 RUSTICK_X11=1 ./restart.sh --release   # 强制 X11（GNOME Wayland 下给 wmctrl 用）
 ```
 

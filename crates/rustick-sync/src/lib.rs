@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader};
 
 use chrono::Utc;
 use reqwest::blocking::Client;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use rustick_core::{
     ApiErrorBody, Attachment, AuthRequest, AuthResponse, ConflictResponse, GroupRecord, Note,
     NoteStore, PutNoteResponse, StoreError, SyncPullResponse,
@@ -90,6 +91,68 @@ fn auth_request(config: &SyncConfig, path: &str) -> Result<AuthResponse, SyncErr
     serde_json::from_str(&body).map_err(|e| SyncError::msg(e.to_string()))
 }
 
+/// 订阅服务端 cursor 推送。连上后先收到当前 cursor，之后每次写入再收到新值。
+/// `on_cursor` 返回 `false` 时结束订阅。
+pub fn listen_cursors(
+    config: &SyncConfig,
+    mut on_cursor: impl FnMut(i64) -> bool,
+    should_continue: impl Fn() -> bool,
+) -> Result<(), SyncError> {
+    if config.token.trim().is_empty() {
+        return Err(SyncError::msg("unauthorized"));
+    }
+    let client = Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| SyncError::msg(e.to_string()))?;
+    let url = format!("{}/v1/sync/events", normalize_url(&config.server_url));
+    let response = client
+        .get(url)
+        .header(AUTHORIZATION, format!("Bearer {}", config.token))
+        .header(ACCEPT, "text/event-stream")
+        .send()
+        .map_err(|e| SyncError::msg(e.to_string()))?;
+    let status = response.status();
+    if status.as_u16() == 401 {
+        return Err(SyncError::msg("unauthorized"));
+    }
+    if !status.is_success() {
+        let body = response.text().unwrap_or_default();
+        return Err(api_error(status, &body));
+    }
+    let mut reader = BufReader::new(response);
+    let mut line = String::new();
+    let mut data = String::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|e| SyncError::msg(e.to_string()))?;
+        if read == 0 {
+            return Ok(());
+        }
+        if !should_continue() {
+            return Ok(());
+        }
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            if let Ok(cursor) = data.trim().parse::<i64>() {
+                if !on_cursor(cursor) {
+                    return Ok(());
+                }
+            }
+            data.clear();
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            if !data.is_empty() {
+                data.push('\n');
+            }
+            data.push_str(rest.trim_start());
+        }
+    }
+}
+
 pub fn health(server_url: &str) -> Result<(), SyncError> {
     let url = format!("{}/v1/health", normalize_url(server_url));
     let response = client()?
@@ -165,6 +228,12 @@ pub fn sync_once(store: &SqliteStore, config: &SyncConfig) -> Result<SyncReport,
         }
     }
 
+    // Incremental pull only lists attachments changed since the cursor; decide uploads
+    // against the full remote snapshot so idle syncs do not rewrite existing files.
+    let snapshot = pull_changes(config, &token, 0)?;
+    for att in &snapshot.attachments {
+        remote_attachments.insert(att.id, att.clone());
+    }
     let local_attachments = store.list_all_attachments()?;
     for att in &local_attachments {
         let Some(note) = store.get_note(att.note_id)? else {
@@ -218,7 +287,8 @@ pub fn sync_once(store: &SqliteStore, config: &SyncConfig) -> Result<SyncReport,
         }
     }
 
-    meta.cursor = after_pull.cursor.max(pull.cursor);
+    let latest = pull_changes(config, &token, 0)?;
+    meta.cursor = latest.cursor.max(after_pull.cursor).max(pull.cursor);
     meta.last_sync_at = Some(Utc::now());
     meta.token = token.clone();
     store.save_sync_meta(&meta)?;

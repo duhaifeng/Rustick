@@ -43,6 +43,9 @@ pub struct ManagerState {
     pub status: Option<String>,
     pub sync_busy: bool,
     pub sync_connected: bool,
+    pub sync_live: bool,
+    pub sync_spin_until: Option<std::time::Instant>,
+    pub sync_flash_until: Option<std::time::Instant>,
     pub last_sync_at: Option<chrono::DateTime<chrono::Utc>>,
     pub settings_open: bool,
     settings_tab: SettingsTab,
@@ -82,6 +85,9 @@ impl ManagerState {
             status: None,
             sync_busy: false,
             sync_connected: false,
+            sync_live: false,
+            sync_spin_until: None,
+            sync_flash_until: None,
             last_sync_at: None,
             settings_open: false,
             settings_tab: SettingsTab::General,
@@ -239,6 +245,61 @@ fn trash_button(ui: &mut egui::Ui, count: usize) -> egui::Response {
         painter.add(Shape::line(arc(rim_y, rim_rx, rim_ry, 0.0, 1.0), stroke));
     }
     resp.on_hover_text(format!("{} ({count})", tr("回收站", "Trash")))
+}
+
+/// 「同步」图标：两个相对的半圆箭头。同步中旋转，拉到新数据时闪烁。
+fn sync_button(ui: &mut egui::Ui, state: &ManagerState) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+    let now = std::time::Instant::now();
+    let spinning = state.sync_busy || state.sync_spin_until.is_some_and(|until| until > now);
+    let flashing = state.sync_flash_until.is_some_and(|until| until > now);
+    if spinning || flashing {
+        ui.ctx().request_repaint();
+    }
+    let mut color = palette().muted;
+    if resp.hovered() {
+        let fill = if resp.is_pointer_button_down_on() {
+            palette().border
+        } else {
+            palette().hover
+        };
+        ui.painter().rect_filled(rect, 8.0, fill);
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        color = palette().accent_deep;
+    }
+    if flashing {
+        let phase = (ui.input(|i| i.time) * 10.0).sin() as f32;
+        color = if phase > 0.0 {
+            palette().accent_deep
+        } else {
+            palette().muted.gamma_multiply(0.35)
+        };
+        ui.ctx().request_repaint();
+    }
+    let angle = if spinning {
+        (ui.input(|i| i.time) as f32) * 4.0
+    } else {
+        0.0
+    };
+    // Phosphor arrows-clockwise，字体见 rustick-app/src/theme.rs icon
+    let galley = ui
+        .painter()
+        .layout_no_wrap("\u{E094}".into(), theme::icon(18.0), color);
+    let size = galley.size();
+    let (s, c) = angle.sin_cos();
+    let half = size / 2.0;
+    let rotated_half = Vec2::new(half.x * c - half.y * s, half.x * s + half.y * c);
+    ui.painter().add(egui::epaint::TextShape {
+        angle,
+        override_text_color: Some(color),
+        ..egui::epaint::TextShape::new(rect.center() - rotated_half, galley, color)
+    });
+    let hint = if spinning {
+        tr("正在同步…", "Syncing…")
+    } else {
+        tr("立即同步", "Sync now")
+    };
+    resp.on_hover_text(hint)
 }
 
 pub fn show_manager(
@@ -472,9 +533,18 @@ pub fn show_manager(
                 // 底部一行：左边拖到此处新建分组，右边回收站图标
                 let zone = ui
                     .horizontal(|ui| {
-                        let zone_w = ui.available_width() - 32.0 - ui.spacing().item_spacing.x;
+                        let icons = if state.sync_connected { 2.0 } else { 1.0 };
+                        let zone_w = ui.available_width()
+                            - 32.0 * icons
+                            - ui.spacing().item_spacing.x * icons;
                         let (zone, _) =
                             ui.allocate_exact_size(Vec2::new(zone_w, 46.0), Sense::hover());
+                        if state.sync_connected
+                            && sync_button(ui, state).clicked()
+                            && !state.sync_busy
+                        {
+                            actions.push(AppAction::SyncNow);
+                        }
                         if trash_button(ui, deleted.len()).clicked() {
                             state.trash_open = true;
                             state.dragging = None;
@@ -1901,6 +1971,14 @@ pub fn show_settings_viewport(
                             tr("未连接", "Not connected").to_string()
                         };
                         ui.label(RichText::new(status_text).color(palette().muted).size(12.5));
+                        if state.sync_connected {
+                            let live_text = if state.sync_live {
+                                tr("长连接在线", "Live connection online")
+                            } else {
+                                tr("长连接重连中", "Live connection reconnecting")
+                            };
+                            ui.label(RichText::new(live_text).color(palette().muted).size(12.0));
+                        }
                         if let Some(last) = state.last_sync_at {
                             ui.label(
                                 RichText::new(format!(

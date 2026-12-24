@@ -53,7 +53,11 @@ pub struct RustickApp {
     smoke_actions: Vec<String>,
     smoke_done: bool,
     sync_worker: Option<crate::sync::SyncWorker>,
+    live_watch: Option<crate::sync::LiveWatch>,
     last_local_change: Option<std::time::Instant>,
+    last_sync_attempt: Option<std::time::Instant>,
+    pending_remote_sync: bool,
+    last_live_cursor: i64,
     startup_sync_done: bool,
 }
 
@@ -96,7 +100,11 @@ impl RustickApp {
             smoke_actions,
             smoke_done: false,
             sync_worker: None,
+            live_watch: None,
             last_local_change: None,
+            last_sync_attempt: None,
+            pending_remote_sync: false,
+            last_live_cursor: 0,
             startup_sync_done: false,
         };
 
@@ -560,6 +568,9 @@ impl RustickApp {
             return;
         }
         self.manager.sync_busy = true;
+        self.manager.sync_spin_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(500));
+        self.last_sync_attempt = Some(std::time::Instant::now());
         self.manager.status = Some(tr("正在同步…", "Syncing…").into());
         self.sync_worker = Some(crate::sync::SyncWorker::start(
             self.store.db_path().to_path_buf(),
@@ -578,18 +589,29 @@ impl RustickApp {
         self.sync_worker = None;
         self.manager.sync_busy = false;
         match event {
-            crate::sync::SyncEvent::Connected { message } => {
+            crate::sync::SyncEvent::Connected {
+                message,
+                pulled,
+                conflicts,
+            } => {
                 self.manager.sync_connected = true;
                 self.manager.status = Some(format!("{} ({message})", tr("已连接", "Connected")));
+                self.flash_if_remote_changes(pulled, conflicts);
                 self.reload_after_sync();
             }
             crate::sync::SyncEvent::Disconnected => {
                 self.manager.sync_connected = false;
+                self.manager.sync_live = false;
                 self.manager.status = Some(tr("已断开", "Disconnected").into());
             }
-            crate::sync::SyncEvent::Synced { message } => {
+            crate::sync::SyncEvent::Synced {
+                message,
+                pulled,
+                conflicts,
+            } => {
                 self.manager.sync_connected = true;
                 self.manager.status = Some(format!("{} ({message})", tr("同步完成", "Sync complete")));
+                self.flash_if_remote_changes(pulled, conflicts);
                 self.reload_after_sync();
             }
             crate::sync::SyncEvent::Failed { message } => {
@@ -599,6 +621,7 @@ impl RustickApp {
         if let Ok(meta) = self.store.get_sync_meta() {
             self.manager.last_sync_at = meta.last_sync_at;
             self.manager.sync_connected = !meta.token.is_empty();
+            self.pending_remote_sync = self.last_live_cursor > meta.cursor;
         }
     }
 
@@ -628,6 +651,69 @@ impl RustickApp {
         }
     }
 
+    fn flash_if_remote_changes(&mut self, pulled: usize, conflicts: usize) {
+        if pulled > 0 || conflicts > 0 {
+            self.manager.sync_flash_until =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(1200));
+        }
+    }
+
+    fn ensure_live_watch(&mut self) {
+        let Ok(meta) = self.store.get_sync_meta() else {
+            return;
+        };
+        if meta.token.is_empty() {
+            if self.live_watch.take().is_some() {
+                self.manager.sync_live = false;
+                self.last_live_cursor = 0;
+                self.pending_remote_sync = false;
+            }
+            return;
+        }
+        let key = format!("{}:{}", self.manager.settings.server_url, meta.token);
+        if self.live_watch.as_ref().is_some_and(|watch| watch.key() == key) {
+            return;
+        }
+        self.live_watch = None;
+        let config = rustick_sync::SyncConfig {
+            server_url: self.manager.settings.server_url.clone(),
+            username: self.manager.settings.username.clone(),
+            password: self.manager.settings.password.clone(),
+            token: meta.token,
+            device_id: self.manager.settings.device_id,
+        };
+        // rustick-app/src/sync.rs LiveWatch::start
+        self.live_watch = Some(crate::sync::LiveWatch::start(config));
+        self.manager.sync_live = false;
+    }
+
+    fn poll_live(&mut self) {
+        loop {
+            let Some(watch) = &self.live_watch else {
+                return;
+            };
+            let Some(event) = watch.poll() else {
+                return;
+            };
+            match event {
+                crate::sync::LiveEvent::Online => self.manager.sync_live = true,
+                crate::sync::LiveEvent::Reconnecting => self.manager.sync_live = false,
+                crate::sync::LiveEvent::Cursor(cursor) => {
+                    self.manager.sync_live = true;
+                    self.last_live_cursor = self.last_live_cursor.max(cursor);
+                    let local = self
+                        .store
+                        .get_sync_meta()
+                        .map(|meta| meta.cursor)
+                        .unwrap_or(0);
+                    if !self.manager.sync_busy && cursor > local {
+                        self.pending_remote_sync = true;
+                    }
+                }
+            }
+        }
+    }
+
     fn maybe_auto_sync(&mut self) {
         if self.sync_worker.is_some() || self.manager.sync_busy {
             return;
@@ -643,11 +729,23 @@ impl RustickApp {
             self.start_sync(crate::sync::SyncCommand::SyncNow);
             return;
         }
+        if self.pending_remote_sync {
+            self.pending_remote_sync = false;
+            self.start_sync(crate::sync::SyncCommand::SyncNow);
+            return;
+        }
         if let Some(changed) = self.last_local_change {
             if changed.elapsed() >= std::time::Duration::from_secs(3) {
                 self.last_local_change = None;
                 self.start_sync(crate::sync::SyncCommand::SyncNow);
+                return;
             }
+        }
+        if self
+            .last_sync_attempt
+            .is_some_and(|at| at.elapsed() >= std::time::Duration::from_secs(300))
+        {
+            self.start_sync(crate::sync::SyncCommand::SyncNow);
         }
     }
 
@@ -692,6 +790,8 @@ impl eframe::App for RustickApp {
 
         self.apply_tray(ctx);
         self.poll_sync();
+        self.ensure_live_watch();
+        self.poll_live();
         self.maybe_auto_sync();
         crate::sticky::fix_ime_commit(ctx);
         #[cfg(target_os = "macos")]
@@ -790,9 +890,23 @@ impl eframe::App for RustickApp {
 
         self.handle_actions(actions, ctx);
 
+        let now = std::time::Instant::now();
+        let spinning = self.manager.sync_busy
+            || self
+                .manager
+                .sync_spin_until
+                .is_some_and(|until| until > now);
+        let flashing = self
+            .manager
+            .sync_flash_until
+            .is_some_and(|until| until > now);
         // Poll tray + autosave timers; keep this slow to stay light on CPU.
-        if self.sync_worker.is_some()
+        if spinning || flashing {
+            ctx.request_repaint();
+        } else if self.sync_worker.is_some()
+            || self.live_watch.is_some()
             || self.last_local_change.is_some()
+            || self.pending_remote_sync
             || self.stickies.values().any(|s| s.dirty || s.geom_dirty)
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));

@@ -263,17 +263,25 @@ impl ServerDb {
 
     pub fn put_group(&self, user_id: Uuid, group: &GroupRecord) -> Result<i64, StoreError> {
         let conn = self.lock()?;
-        if let Some(existing) = conn
+        if let Some((existing, deleted)) = conn
             .query_row(
-                "SELECT updated_at FROM groups WHERE user_id = ?1 AND name = ?2",
+                "SELECT updated_at, deleted FROM groups WHERE user_id = ?1 AND name = ?2",
                 params![user_id.to_string(), group.name],
-                |r| r.get::<_, String>(0),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
             )
             .optional()
             .map_err(|e| StoreError::Database(e.to_string()))?
         {
-            if let Ok(existing_at) = parse_dt(&existing) {
+            if deleted != 0 && group.deleted || deleted == 0 && !group.deleted {
+                if let Ok(existing_at) = parse_dt(&existing) {
+                    if group.updated_at <= existing_at {
+                        drop(conn);
+                        return self.current_cursor(user_id);
+                    }
+                }
+            } else if let Ok(existing_at) = parse_dt(&existing) {
                 if group.updated_at < existing_at {
+                    drop(conn);
                     return self.current_cursor(user_id);
                 }
             }

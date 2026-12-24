@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use rustick_core::{Note, NoteStore};
 use rustick_store::SqliteStore;
-use rustick_sync::{register, sync_once, SyncConfig};
+use rustick_sync::{listen_cursors, register, sync_once, SyncConfig};
 use uuid::Uuid;
 
 fn start_server() -> (tempfile::TempDir, String) {
@@ -181,4 +181,109 @@ fn attachments_sync_between_clients() {
         store_b.read_attachment_bytes(&loaded[0]).unwrap(),
         b"\x89PNG-sync"
     );
+}
+
+#[test]
+fn large_attachments_sync_between_clients() {
+    let (_server_dir, url) = start_server();
+    let (_a_dir, store_a) = open_store();
+    let (_b_dir, store_b) = open_store();
+
+    let mut cfg = config(&url, "erin");
+    cfg.token = register(&cfg).unwrap().token;
+
+    let mut note = Note::new("大图");
+    store_a.upsert_note(&note).unwrap();
+    let bytes = vec![0x5a; 3 * 1024 * 1024];
+    let att = store_a
+        .add_attachment(note.id, "wallpaper.png", "image/png", &bytes)
+        .unwrap();
+    note.body = format!("![wallpaper](attachment://{})", att.id);
+    note.touch();
+    store_a.upsert_note(&note).unwrap();
+    sync_once(&store_a, &cfg).unwrap();
+
+    sync_once(&store_b, &cfg).unwrap();
+    let loaded = store_b.list_attachments(note.id).unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(store_b.read_attachment_bytes(&loaded[0]).unwrap(), bytes);
+}
+
+#[test]
+fn second_sync_without_changes_does_not_advance_cursor() {
+    let (_server_dir, url) = start_server();
+    let (_dir, store) = open_store();
+    let mut cfg = config(&url, "erin");
+    cfg.token = register(&cfg).unwrap().token;
+
+    let mut note = Note::new("带图");
+    note.group_name = "工作".into();
+    store.upsert_note(&note).unwrap();
+    store
+        .add_attachment(note.id, "图.png", "image/png", b"\x89PNG-sync")
+        .unwrap();
+
+    sync_once(&store, &cfg).unwrap();
+    let first = store.get_sync_meta().unwrap().cursor;
+    sync_once(&store, &cfg).unwrap();
+    let second = store.get_sync_meta().unwrap().cursor;
+    assert_eq!(
+        first, second,
+        "idle sync should not rewrite groups or attachments"
+    );
+}
+
+#[test]
+fn sse_rejects_missing_token() {
+    let (_server_dir, url) = start_server();
+    let cfg = config(&url, "alice");
+    let err = listen_cursors(&cfg, |_| true, || true).unwrap_err();
+    assert!(
+        err.to_string().contains("unauthorized") || err.to_string().contains("401"),
+        "{err}"
+    );
+}
+
+#[test]
+fn sse_notifies_when_another_client_writes() {
+    let (_server_dir, url) = start_server();
+    let (_a_dir, store_a) = open_store();
+    let (_b_dir, store_b) = open_store();
+
+    let mut cfg_a = config(&url, "alice");
+    let auth = register(&cfg_a).unwrap();
+    cfg_a.token = auth.token.clone();
+
+    let mut cfg_b = config(&url, "alice");
+    cfg_b.token = auth.token;
+    sync_once(&store_b, &cfg_b).unwrap();
+    let before = store_b.get_sync_meta().unwrap().cursor;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let listen_cfg = cfg_b.clone();
+    std::thread::spawn(move || {
+        let _ = listen_cursors(
+            &listen_cfg,
+            |cursor| {
+                let _ = tx.send(cursor);
+                true
+            },
+            || true,
+        );
+    });
+
+    let initial = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("SSE should send the current cursor on connect");
+    assert_eq!(initial, before);
+
+    let mut note = Note::new("推送");
+    note.body = "来自另一台设备".into();
+    store_a.upsert_note(&note).unwrap();
+    sync_once(&store_a, &cfg_a).unwrap();
+
+    let pushed = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("SSE should notify after another client writes");
+    assert!(pushed > before, "cursor {pushed} should advance past {before}");
 }
