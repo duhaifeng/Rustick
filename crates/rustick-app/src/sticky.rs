@@ -136,6 +136,9 @@ pub fn ime_composing(ctx: &egui::Context) -> bool {
 /// macOS 取消组字时 egui-winit 只送 Disabled，文本框要靠空 Preedit 才能清掉拼音。
 /// 每个窗口（viewport）每帧开头调用一次。
 pub fn fix_ime_commit(ctx: &egui::Context) {
+    #[cfg(target_os = "macos")]
+    // rustick-app/src/macos.rs apply_direct_ime_commits
+    crate::macos::apply_direct_ime_commits(ctx);
     let key = ime_composing_key(ctx);
     let mut composing = ctx.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
     ctx.input_mut(|i| {
