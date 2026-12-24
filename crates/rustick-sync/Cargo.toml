@@ -1,0 +1,22 @@
+[package]
+name = "rustick-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HTTP sync client for Rustick"
+
+[dependencies]
+rustick-core = { workspace = true }
+rustick-store = { workspace = true }
+chrono = { workspace = true }
+hex = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+rustick-server = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }

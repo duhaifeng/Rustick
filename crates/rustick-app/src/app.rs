@@ -34,6 +34,10 @@ pub enum AppAction {
     ReorderNote(Uuid, Option<Uuid>),
     ExportNotes,
     ImportNotes,
+    RegisterSync,
+    ConnectSync,
+    DisconnectSync,
+    SyncNow,
     Quit,
 }
 
@@ -48,6 +52,9 @@ pub struct RustickApp {
     status: Option<String>,
     smoke_actions: Vec<String>,
     smoke_done: bool,
+    sync_worker: Option<crate::sync::SyncWorker>,
+    last_local_change: Option<std::time::Instant>,
+    startup_sync_done: bool,
 }
 
 impl RustickApp {
@@ -72,16 +79,25 @@ impl RustickApp {
             .map(str::to_string)
             .collect();
 
+        let mut manager = ManagerState::new(settings);
+        if let Ok(meta) = store.get_sync_meta() {
+            manager.sync_connected = !meta.token.is_empty();
+            manager.last_sync_at = meta.last_sync_at;
+        }
+
         let mut app = Self {
             store,
             stickies: HashMap::new(),
-            manager: ManagerState::new(settings),
+            manager,
             tray,
             first_frame: true,
             quit: false,
             status: None,
             smoke_actions,
             smoke_done: false,
+            sync_worker: None,
+            last_local_change: None,
+            startup_sync_done: false,
         };
 
         // 每次启动都直接进入管理器。
@@ -188,6 +204,7 @@ impl RustickApp {
             sticky.cached_win = ws;
             self.stickies.insert(id, sticky);
         }
+        self.last_local_change = Some(std::time::Instant::now());
         id
     }
 
@@ -238,6 +255,7 @@ impl RustickApp {
         if let Err(e) = self.store.soft_delete_note(id) {
             self.status = Some(format!("{}: {e}", tr("删除失败", "Delete failed")));
         }
+        self.last_local_change = Some(std::time::Instant::now());
     }
 
     fn restore_note(&mut self, id: Uuid) {
@@ -245,6 +263,7 @@ impl RustickApp {
         if let Err(e) = self.store.restore_note(id) {
             self.status = Some(format!("{}: {e}", tr("恢复失败", "Restore failed")));
         }
+        self.last_local_change = Some(std::time::Instant::now());
     }
 
     fn purge_note(&mut self, id: Uuid) {
@@ -253,6 +272,7 @@ impl RustickApp {
         if let Err(e) = self.store.purge_note(id) {
             self.status = Some(format!("{}: {e}", tr("彻底删除失败", "Permanent delete failed")));
         }
+        self.last_local_change = Some(std::time::Instant::now());
     }
 
     fn show_all(&mut self) {
@@ -276,6 +296,7 @@ impl RustickApp {
         if let Err(e) = self.store.rename_group(&old, &new) {
             self.status = Some(format!("{}: {e}", tr("分组保存失败", "Saving group failed")));
         }
+        self.last_local_change = Some(std::time::Instant::now());
     }
 
     fn set_group(&mut self, id: Uuid, group: String) {
@@ -285,6 +306,7 @@ impl RustickApp {
             state.note.group_name = group;
             state.note.sort_order = sort_order;
             flush_note(&self.store, state);
+            self.last_local_change = Some(std::time::Instant::now());
             return;
         }
         let Ok(Some(mut note)) = self.store.get_note(id) else {
@@ -296,6 +318,7 @@ impl RustickApp {
         if let Err(e) = self.store.upsert_note(&note) {
             self.status = Some(format!("{}: {e}", tr("分组保存失败", "Saving group failed")));
         }
+        self.last_local_change = Some(std::time::Instant::now());
     }
 
     fn set_note_text(&mut self, id: Uuid, title: String, body: String) {
@@ -328,6 +351,7 @@ impl RustickApp {
         if let Err(err) = self.store.upsert_note(&note) {
             self.status = Some(format!("{}: {err}", tr("保存失败", "Save failed")));
         }
+        self.last_local_change = Some(std::time::Instant::now());
     }
 
     fn set_readonly(&mut self, id: Uuid, readonly: bool) {
@@ -339,9 +363,11 @@ impl RustickApp {
                 flush_note(&self.store, state);
             }
             state.note.readonly = readonly;
+            state.note.touch();
             if let Err(e) = self.store.upsert_note(&state.note) {
                 self.status = Some(format!("{}: {e}", tr("保存失败", "Save failed")));
             }
+            self.last_local_change = Some(std::time::Instant::now());
             return;
         }
         let Ok(Some(mut note)) = self.store.get_note(id) else {
@@ -351,9 +377,11 @@ impl RustickApp {
             return;
         }
         note.readonly = readonly;
+        note.touch();
         if let Err(e) = self.store.upsert_note(&note) {
             self.status = Some(format!("{}: {e}", tr("保存失败", "Save failed")));
         }
+        self.last_local_change = Some(std::time::Instant::now());
     }
 
     fn reorder_note(&mut self, id: Uuid, before: Option<Uuid>) {
@@ -370,6 +398,7 @@ impl RustickApp {
                 state.note.sort_order = note.sort_order;
             }
         }
+        self.last_local_change = Some(std::time::Instant::now());
     }
 
     fn export_notes(&mut self) {
@@ -490,12 +519,17 @@ impl RustickApp {
                     if let Err(e) = self.store.delete_group(&group) {
                         self.status = Some(format!("{}: {e}", tr("分组保存失败", "Saving group failed")));
                     }
+                    self.last_local_change = Some(std::time::Instant::now());
                 }
                 AppAction::SetNoteText(id, title, body) => self.set_note_text(id, title, body),
                 AppAction::SetReadonly(id, readonly) => self.set_readonly(id, readonly),
                 AppAction::ReorderNote(id, before) => self.reorder_note(id, before),
                 AppAction::ExportNotes => self.export_notes(),
                 AppAction::ImportNotes => self.import_notes(),
+                AppAction::RegisterSync => self.start_sync(crate::sync::SyncCommand::Register),
+                AppAction::ConnectSync => self.start_sync(crate::sync::SyncCommand::Connect),
+                AppAction::DisconnectSync => self.start_sync(crate::sync::SyncCommand::Disconnect),
+                AppAction::SyncNow => self.start_sync(crate::sync::SyncCommand::SyncNow),
                 AppAction::Quit => {
                     self.flush_all();
                     self.quit = true;
@@ -509,8 +543,110 @@ impl RustickApp {
         for state in self.stickies.values_mut() {
             if state.dirty {
                 flush_note(&self.store, state);
+                self.last_local_change = Some(std::time::Instant::now());
             } else if state.geom_dirty {
                 flush_geometry(&self.store, state);
+            }
+        }
+    }
+
+    fn start_sync(&mut self, command: crate::sync::SyncCommand) {
+        if self.sync_worker.is_some() {
+            return;
+        }
+        self.flush_all();
+        if let Err(e) = self.store.save_settings(&self.manager.settings) {
+            self.manager.status = Some(format!("{}: {e}", tr("保存失败", "Save failed")));
+            return;
+        }
+        self.manager.sync_busy = true;
+        self.manager.status = Some(tr("正在同步…", "Syncing…").into());
+        self.sync_worker = Some(crate::sync::SyncWorker::start(
+            self.store.db_path().to_path_buf(),
+            self.manager.settings.clone(),
+            command,
+        ));
+    }
+
+    fn poll_sync(&mut self) {
+        let Some(worker) = &self.sync_worker else {
+            return;
+        };
+        let Some(event) = worker.poll() else {
+            return;
+        };
+        self.sync_worker = None;
+        self.manager.sync_busy = false;
+        match event {
+            crate::sync::SyncEvent::Connected { message } => {
+                self.manager.sync_connected = true;
+                self.manager.status = Some(format!("{} ({message})", tr("已连接", "Connected")));
+                self.reload_after_sync();
+            }
+            crate::sync::SyncEvent::Disconnected => {
+                self.manager.sync_connected = false;
+                self.manager.status = Some(tr("已断开", "Disconnected").into());
+            }
+            crate::sync::SyncEvent::Synced { message } => {
+                self.manager.sync_connected = true;
+                self.manager.status = Some(format!("{} ({message})", tr("同步完成", "Sync complete")));
+                self.reload_after_sync();
+            }
+            crate::sync::SyncEvent::Failed { message } => {
+                self.manager.status = Some(format!("{}: {message}", tr("同步失败", "Sync failed")));
+            }
+        }
+        if let Ok(meta) = self.store.get_sync_meta() {
+            self.manager.last_sync_at = meta.last_sync_at;
+            self.manager.sync_connected = !meta.token.is_empty();
+        }
+    }
+
+    fn reload_after_sync(&mut self) {
+        if let Ok(settings) = self.store.get_settings() {
+            let password = self.manager.settings.password.clone();
+            self.manager.settings = settings;
+            if self.manager.settings.password.is_empty() {
+                self.manager.settings.password = password;
+            }
+        }
+        let ids: Vec<Uuid> = self.stickies.keys().copied().collect();
+        for id in ids {
+            let Some(note) = self.store.get_note(id).ok().flatten() else {
+                self.hide_sticky(id);
+                continue;
+            };
+            if note.is_deleted() || note.is_purged() {
+                self.hide_sticky(id);
+                continue;
+            }
+            if let Some(state) = self.stickies.get_mut(&id) {
+                if !state.dirty {
+                    state.note = note;
+                }
+            }
+        }
+    }
+
+    fn maybe_auto_sync(&mut self) {
+        if self.sync_worker.is_some() || self.manager.sync_busy {
+            return;
+        }
+        let Ok(meta) = self.store.get_sync_meta() else {
+            return;
+        };
+        if meta.token.is_empty() {
+            return;
+        }
+        if !self.startup_sync_done {
+            self.startup_sync_done = true;
+            self.start_sync(crate::sync::SyncCommand::SyncNow);
+            return;
+        }
+        if let Some(changed) = self.last_local_change {
+            if changed.elapsed() >= std::time::Duration::from_secs(3) {
+                self.last_local_change = None;
+                self.start_sync(crate::sync::SyncCommand::SyncNow);
             }
         }
     }
@@ -555,6 +691,8 @@ impl eframe::App for RustickApp {
         }
 
         self.apply_tray(ctx);
+        self.poll_sync();
+        self.maybe_auto_sync();
         crate::sticky::fix_ime_commit(ctx);
         #[cfg(target_os = "macos")]
         crate::macos::sync(ctx);
@@ -653,7 +791,10 @@ impl eframe::App for RustickApp {
         self.handle_actions(actions, ctx);
 
         // Poll tray + autosave timers; keep this slow to stay light on CPU.
-        if self.stickies.values().any(|s| s.dirty || s.geom_dirty) {
+        if self.sync_worker.is_some()
+            || self.last_local_change.is_some()
+            || self.stickies.values().any(|s| s.dirty || s.geom_dirty)
+        {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(1000));

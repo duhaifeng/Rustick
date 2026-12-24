@@ -121,28 +121,50 @@ fn bar_tint(color: NoteColor) -> Color32 {
     Color32::from_rgb(r, g, b).lerp_to_gamma(ink_on(color), 0.07)
 }
 
+fn ime_composing_key(ctx: &egui::Context) -> Id {
+    Id::new(("ime-composing", ctx.viewport_id()))
+}
+
+/// 当前窗口是否正在用输入法组字（拼音尚未上屏）。
+pub fn ime_composing(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(ime_composing_key(ctx)))
+        .unwrap_or(false)
+}
+
 /// 部分输入法（如 fcitx5 的 windinput/qingjian）只发 Commit，不发 Enabled/Preedit。
 /// egui 文本框收不到预编辑就会丢弃这类 Commit，所以这里把它转成普通文本输入。
+/// macOS 取消组字时 egui-winit 只送 Disabled，文本框要靠空 Preedit 才能清掉拼音。
 /// 每个窗口（viewport）每帧开头调用一次。
 pub fn fix_ime_commit(ctx: &egui::Context) {
-    let key = Id::new(("ime-composing", ctx.viewport_id()));
+    let key = ime_composing_key(ctx);
     let mut composing = ctx.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
     ctx.input_mut(|i| {
-        for event in i.events.iter_mut() {
+        let mut events = Vec::with_capacity(i.events.len() + 1);
+        for event in i.events.drain(..) {
             match event {
-                egui::Event::Ime(egui::ImeEvent::Preedit(text)) if !text.is_empty() => {
-                    composing = true;
+                egui::Event::Ime(egui::ImeEvent::Preedit(text)) => {
+                    composing = !text.is_empty();
+                    events.push(egui::Event::Ime(egui::ImeEvent::Preedit(text)));
                 }
-                egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
+                egui::Event::Ime(egui::ImeEvent::Commit(mut text)) => {
                     if !composing && !text.is_empty() {
-                        *event = egui::Event::Text(std::mem::take(text));
+                        events.push(egui::Event::Text(std::mem::take(&mut text)));
+                    } else {
+                        events.push(egui::Event::Ime(egui::ImeEvent::Commit(text)));
                     }
                     composing = false;
                 }
-                egui::Event::Ime(egui::ImeEvent::Disabled) => composing = false,
-                _ => {}
+                egui::Event::Ime(egui::ImeEvent::Disabled) => {
+                    if composing {
+                        events.push(egui::Event::Ime(egui::ImeEvent::Preedit(String::new())));
+                    }
+                    composing = false;
+                    events.push(egui::Event::Ime(egui::ImeEvent::Disabled));
+                }
+                other => events.push(other),
             }
         }
+        i.events = events;
     });
     ctx.data_mut(|d| d.insert_temp(key, composing));
 }
@@ -589,7 +611,7 @@ fn show_title(ui: &mut Ui, state: &mut StickyUiState, ink: Color32) {
         if resp.has_focus() {
             state.title_focus_seen = true;
         }
-        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape)) && !ime_composing(ui.ctx());
         let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
         if esc {
             state.note.title.clone_from(&state.title_before);
@@ -1593,7 +1615,9 @@ fn show_note_body(
         state.note.body = parts_to_body(&parts);
         mark_dirty(state);
     }
-    if !state.note.readonly {
+    if ime_composing(ctx) {
+        state.format_bar.saved = None;
+    } else if !state.note.readonly {
         if let Some(saved) = live_selection
             .clone()
             .or_else(|| state.format_bar.saved.clone())

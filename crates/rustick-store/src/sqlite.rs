@@ -4,15 +4,20 @@ use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
-use rustick_core::{AppSettings, Attachment, Note, NoteColor, NoteStore, StoreError, WindowState};
+use rustick_core::{
+    AppSettings, Attachment, GroupRecord, Note, NoteColor, NoteStore, NoteSyncState, StoreError,
+    SyncMeta, WindowState,
+};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::paths::attachments_dir;
+use crate::secrets;
 
 pub struct SqliteStore {
     conn: Mutex<Connection>,
     data_dir: PathBuf,
+    db_path: PathBuf,
 }
 
 impl SqliteStore {
@@ -42,9 +47,15 @@ impl SqliteStore {
             }
         };
 
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+
         let store = Self {
             conn: Mutex::new(conn),
             data_dir,
+            db_path: db_path.to_path_buf(),
         };
         store.migrate()?;
         store.ensure_settings()?;
@@ -53,6 +64,10 @@ impl SqliteStore {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
     }
 
     fn migrate(&self) -> Result<(), StoreError> {
@@ -76,7 +91,8 @@ impl SqliteStore {
                 deleted_at TEXT,
                 group_name TEXT NOT NULL DEFAULT '',
                 readonly INTEGER NOT NULL DEFAULT 0,
-                sort_order INTEGER NOT NULL DEFAULT 0
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                purged_at TEXT
             );
 
             CREATE TABLE IF NOT EXISTS attachments (
@@ -114,7 +130,24 @@ impl SqliteStore {
             );
 
             CREATE TABLE IF NOT EXISTS groups (
-                name TEXT PRIMARY KEY NOT NULL
+                name TEXT PRIMARY KEY NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT '',
+                deleted INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_meta (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                cursor INTEGER NOT NULL DEFAULT 0,
+                last_sync_at TEXT,
+                token TEXT NOT NULL DEFAULT '',
+                username TEXT NOT NULL DEFAULT '',
+                server_url TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS note_sync (
+                note_id TEXT PRIMARY KEY NOT NULL,
+                synced_revision INTEGER NOT NULL,
+                synced_fingerprint TEXT NOT NULL
             );
             "#,
         )
@@ -128,11 +161,13 @@ impl SqliteStore {
         let mut has_group = false;
         let mut has_readonly = false;
         let mut has_sort_order = false;
+        let mut has_purged_at = false;
         for name in names {
             match name.map_err(|e| StoreError::Database(e.to_string()))?.as_str() {
                 "group_name" => has_group = true,
                 "readonly" => has_readonly = true,
                 "sort_order" => has_sort_order = true,
+                "purged_at" => has_purged_at = true,
                 _ => {}
             }
         }
@@ -173,6 +208,45 @@ impl SqliteStore {
             )
             .map_err(|e| StoreError::Database(e.to_string()))?;
         }
+        if !has_purged_at {
+            conn.execute("ALTER TABLE notes ADD COLUMN purged_at TEXT", [])
+                .map_err(|e| StoreError::Database(e.to_string()))?;
+        }
+        let mut group_info = conn
+            .prepare("PRAGMA table_info(groups)")
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let group_cols = group_info
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let mut has_group_updated = false;
+        let mut has_group_deleted = false;
+        for col in group_cols {
+            match col.map_err(|e| StoreError::Database(e.to_string()))?.as_str() {
+                "updated_at" => has_group_updated = true,
+                "deleted" => has_group_deleted = true,
+                _ => {}
+            }
+        }
+        drop(group_info);
+        if !has_group_updated {
+            conn.execute(
+                "ALTER TABLE groups ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''",
+                [],
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        }
+        if !has_group_deleted {
+            conn.execute(
+                "ALTER TABLE groups ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        }
+        conn.execute(
+            "UPDATE groups SET updated_at = ?1 WHERE updated_at = ''",
+            params![Utc::now().to_rfc3339()],
+        )
+        .map_err(|e| StoreError::Database(e.to_string()))?;
         let mut settings_info = conn
             .prepare("PRAGMA table_info(settings)")
             .map_err(|e| StoreError::Database(e.to_string()))?;
@@ -232,9 +306,15 @@ impl SqliteStore {
         }
         // 旧库里分组只写在便签上，启动时补进 groups。
         conn.execute(
-            "INSERT OR IGNORE INTO groups (name)
-             SELECT DISTINCT group_name FROM notes
-             WHERE deleted_at IS NULL AND group_name <> ''",
+            "INSERT OR IGNORE INTO groups (name, updated_at, deleted)
+             SELECT DISTINCT group_name, ?1, 0 FROM notes
+             WHERE deleted_at IS NULL AND purged_at IS NULL AND group_name <> ''",
+            params![Utc::now().to_rfc3339()],
+        )
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+        conn.execute(
+            "INSERT OR IGNORE INTO sync_meta (id, cursor, token, username, server_url)
+             VALUES (1, 0, '', '', '')",
             [],
         )
         .map_err(|e| StoreError::Database(e.to_string()))?;
@@ -247,7 +327,7 @@ impl SqliteStore {
             .lock()
             .map_err(|e| StoreError::Database(e.to_string()))?;
         let mut stmt = conn
-            .prepare("SELECT name FROM groups ORDER BY name COLLATE NOCASE")
+            .prepare("SELECT name FROM groups WHERE deleted = 0 ORDER BY name COLLATE NOCASE")
             .map_err(|e| StoreError::Database(e.to_string()))?;
         let rows = stmt
             .query_map([], |row| row.get::<_, String>(0))
@@ -270,18 +350,24 @@ impl SqliteStore {
         let tx = conn
             .unchecked_transaction()
             .map_err(|e| StoreError::Database(e.to_string()))?;
+        let now = Utc::now().to_rfc3339();
         tx.execute(
-            "INSERT OR IGNORE INTO groups (name) VALUES (?1)",
-            params![new],
+            "INSERT INTO groups (name, updated_at, deleted) VALUES (?1, ?2, 0)
+             ON CONFLICT(name) DO UPDATE SET updated_at = excluded.updated_at, deleted = 0",
+            params![new, now],
         )
         .map_err(|e| StoreError::Database(e.to_string()))?;
         tx.execute(
-            "UPDATE notes SET group_name = ?1 WHERE group_name = ?2 AND deleted_at IS NULL",
-            params![new, old],
+            "UPDATE notes SET group_name = ?1, revision = revision + 1, updated_at = ?2
+             WHERE group_name = ?3 AND purged_at IS NULL",
+            params![new, now, old],
         )
         .map_err(|e| StoreError::Database(e.to_string()))?;
-        tx.execute("DELETE FROM groups WHERE name = ?1", params![old])
-            .map_err(|e| StoreError::Database(e.to_string()))?;
+        tx.execute(
+            "UPDATE groups SET deleted = 1, updated_at = ?1 WHERE name = ?2",
+            params![now, old],
+        )
+        .map_err(|e| StoreError::Database(e.to_string()))?;
         tx.commit()
             .map_err(|e| StoreError::Database(e.to_string()))?;
         Ok(())
@@ -292,8 +378,11 @@ impl SqliteStore {
             .conn
             .lock()
             .map_err(|e| StoreError::Database(e.to_string()))?;
-        conn.execute("DELETE FROM groups WHERE name = ?1", params![name])
-            .map_err(|e| StoreError::Database(e.to_string()))?;
+        conn.execute(
+            "UPDATE groups SET deleted = 1, updated_at = ?1 WHERE name = ?2",
+            params![Utc::now().to_rfc3339(), name],
+        )
+        .map_err(|e| StoreError::Database(e.to_string()))?;
         Ok(())
     }
 
@@ -340,16 +429,244 @@ impl SqliteStore {
         let tx = conn
             .unchecked_transaction()
             .map_err(|e| StoreError::Database(e.to_string()))?;
+        let now = Utc::now().to_rfc3339();
         for (order, note_id) in ids.iter().enumerate() {
             tx.execute(
-                "UPDATE notes SET sort_order = ?1 WHERE id = ?2",
-                params![order as i64, note_id.to_string()],
+                "UPDATE notes SET sort_order = ?1, revision = revision + 1, updated_at = ?2 WHERE id = ?3",
+                params![order as i64, now, note_id.to_string()],
             )
             .map_err(|e| StoreError::Database(e.to_string()))?;
         }
         tx.commit()
             .map_err(|e| StoreError::Database(e.to_string()))?;
         Ok(())
+    }
+
+    pub fn list_notes_for_sync(&self) -> Result<Vec<Note>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let mut stmt = conn
+            .prepare(&format!("SELECT {NOTE_COLUMNS} FROM notes"))
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map([], row_to_note)
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| StoreError::Database(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_groups_for_sync(&self) -> Result<Vec<GroupRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let mut stmt = conn
+            .prepare("SELECT name, deleted, updated_at FROM groups")
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let deleted: i64 = row.get(1)?;
+                let updated: String = row.get(2)?;
+                Ok((row.get::<_, String>(0)?, deleted, updated))
+            })
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (name, deleted, updated) = row.map_err(|e| StoreError::Database(e.to_string()))?;
+            let updated_at = if updated.is_empty() {
+                Utc::now()
+            } else {
+                parse_dt(&updated)?
+            };
+            out.push(GroupRecord {
+                name,
+                deleted: deleted != 0,
+                updated_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn apply_group_record(&self, group: &GroupRecord) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO groups (name, updated_at, deleted) VALUES (?1, ?2, ?3)
+             ON CONFLICT(name) DO UPDATE SET
+               updated_at = excluded.updated_at,
+               deleted = excluded.deleted",
+            params![
+                group.name,
+                group.updated_at.to_rfc3339(),
+                group.deleted as i64
+            ],
+        )
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn list_all_attachments(&self) -> Result<Vec<Attachment>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, note_id, filename, mime, sha256, relative_path, created_at FROM attachments",
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(Attachment {
+                    id: Uuid::parse_str(&row.get::<_, String>(0)?).map_err(|e| {
+                        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            e.to_string(),
+                        )))
+                    })?,
+                    note_id: Uuid::parse_str(&row.get::<_, String>(1)?).map_err(|e| {
+                        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            e.to_string(),
+                        )))
+                    })?,
+                    filename: row.get(2)?,
+                    mime: row.get(3)?,
+                    sha256: row.get(4)?,
+                    relative_path: row.get(5)?,
+                    created_at: parse_dt(&row.get::<_, String>(6)?).map_err(|e| {
+                        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            e.to_string(),
+                        )))
+                    })?,
+                })
+            })
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| StoreError::Database(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_attachment(&self, id: Uuid) -> Result<Option<Attachment>, StoreError> {
+        Ok(self
+            .list_all_attachments()?
+            .into_iter()
+            .find(|att| att.id == id))
+    }
+
+    pub fn read_attachment_bytes(&self, attachment: &Attachment) -> Result<Vec<u8>, StoreError> {
+        fs::read(self.attachment_absolute_path(attachment)).map_err(|e| StoreError::Io(e.to_string()))
+    }
+
+    pub fn get_sync_meta(&self) -> Result<SyncMeta, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        conn.query_row(
+            "SELECT cursor, last_sync_at, token, username, server_url FROM sync_meta WHERE id = 1",
+            [],
+            |row| {
+                let last: Option<String> = row.get(1)?;
+                Ok(SyncMeta {
+                    cursor: row.get(0)?,
+                    last_sync_at: last.and_then(|s| parse_dt(&s).ok()),
+                    token: row.get(2)?,
+                    username: row.get(3)?,
+                    server_url: row.get(4)?,
+                })
+            },
+        )
+        .map_err(|e| StoreError::Database(e.to_string()))
+    }
+
+    pub fn save_sync_meta(&self, meta: &SyncMeta) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO sync_meta (id, cursor, last_sync_at, token, username, server_url)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+               cursor = excluded.cursor,
+               last_sync_at = excluded.last_sync_at,
+               token = excluded.token,
+               username = excluded.username,
+               server_url = excluded.server_url",
+            params![
+                meta.cursor,
+                meta.last_sync_at.map(|d| d.to_rfc3339()),
+                meta.token,
+                meta.username,
+                meta.server_url,
+            ],
+        )
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn get_note_sync(&self, id: Uuid) -> Result<Option<NoteSyncState>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        conn.query_row(
+            "SELECT note_id, synced_revision, synced_fingerprint FROM note_sync WHERE note_id = ?1",
+            params![id.to_string()],
+            |row| {
+                Ok(NoteSyncState {
+                    note_id: Uuid::parse_str(&row.get::<_, String>(0)?).map_err(|e| {
+                        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            e.to_string(),
+                        )))
+                    })?,
+                    synced_revision: row.get::<_, i64>(1)? as u64,
+                    synced_fingerprint: row.get(2)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| StoreError::Database(e.to_string()))
+    }
+
+    pub fn mark_note_synced(&self, note: &Note) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO note_sync (note_id, synced_revision, synced_fingerprint)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(note_id) DO UPDATE SET
+               synced_revision = excluded.synced_revision,
+               synced_fingerprint = excluded.synced_fingerprint",
+            params![
+                note.id.to_string(),
+                note.revision as i64,
+                note.sync_fingerprint()
+            ],
+        )
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn note_is_dirty(&self, note: &Note) -> Result<bool, StoreError> {
+        match self.get_note_sync(note.id)? {
+            Some(state) => Ok(state.synced_fingerprint != note.sync_fingerprint()),
+            None => Ok(true),
+        }
     }
 
     fn ensure_settings(&self) -> Result<(), StoreError> {
@@ -534,10 +851,19 @@ fn row_to_note(row: &rusqlite::Row<'_>) -> Result<Note, rusqlite::Error> {
         group_name: row.get::<_, String>(11).unwrap_or_default(),
         readonly: row.get::<_, i64>(12).unwrap_or(0) != 0,
         sort_order: row.get::<_, i64>(13).unwrap_or(0),
+        purged_at: match row.get::<_, Option<String>>(14).unwrap_or(None) {
+            Some(s) => Some(parse_dt(&s).map_err(|e| {
+                rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    e.to_string(),
+                )))
+            })?),
+            None => None,
+        },
     })
 }
 
-const NOTE_COLUMNS: &str = "id, title, body, color, opacity, pinned, collapsed, created_at, updated_at, revision, deleted_at, group_name, readonly, sort_order";
+const NOTE_COLUMNS: &str = "id, title, body, color, opacity, pinned, collapsed, created_at, updated_at, revision, deleted_at, group_name, readonly, sort_order, purged_at";
 
 fn guess_mime(filename: &str) -> &'static str {
     let lower = filename.to_ascii_lowercase();
@@ -562,7 +888,7 @@ impl NoteStore for SqliteStore {
             .map_err(|e| StoreError::Database(e.to_string()))?;
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT {NOTE_COLUMNS} FROM notes WHERE deleted_at IS NULL
+                "SELECT {NOTE_COLUMNS} FROM notes WHERE deleted_at IS NULL AND purged_at IS NULL
                  ORDER BY sort_order ASC, updated_at DESC"
             ))
             .map_err(|e| StoreError::Database(e.to_string()))?;
@@ -583,7 +909,7 @@ impl NoteStore for SqliteStore {
             .map_err(|e| StoreError::Database(e.to_string()))?;
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT {NOTE_COLUMNS} FROM notes WHERE deleted_at IS NOT NULL
+                "SELECT {NOTE_COLUMNS} FROM notes WHERE deleted_at IS NOT NULL AND purged_at IS NULL
                  ORDER BY deleted_at DESC"
             ))
             .map_err(|e| StoreError::Database(e.to_string()))?;
@@ -616,16 +942,17 @@ impl NoteStore for SqliteStore {
             .conn
             .lock()
             .map_err(|e| StoreError::Database(e.to_string()))?;
-        if note.deleted_at.is_none() && !note.group_name.is_empty() {
+        if note.deleted_at.is_none() && note.purged_at.is_none() && !note.group_name.is_empty() {
             conn.execute(
-                "INSERT OR IGNORE INTO groups (name) VALUES (?1)",
-                params![note.group_name],
+                "INSERT INTO groups (name, updated_at, deleted) VALUES (?1, ?2, 0)
+                 ON CONFLICT(name) DO UPDATE SET deleted = 0",
+                params![note.group_name, Utc::now().to_rfc3339()],
             )
             .map_err(|e| StoreError::Database(e.to_string()))?;
         }
         conn.execute(
-            "INSERT INTO notes (id, title, body, color, opacity, pinned, collapsed, created_at, updated_at, revision, deleted_at, group_name, readonly, sort_order)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+            "INSERT INTO notes (id, title, body, color, opacity, pinned, collapsed, created_at, updated_at, revision, deleted_at, group_name, readonly, sort_order, purged_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
              ON CONFLICT(id) DO UPDATE SET
                title=excluded.title,
                body=excluded.body,
@@ -638,7 +965,8 @@ impl NoteStore for SqliteStore {
                deleted_at=excluded.deleted_at,
                group_name=excluded.group_name,
                readonly=excluded.readonly,
-               sort_order=excluded.sort_order",
+               sort_order=excluded.sort_order,
+               purged_at=excluded.purged_at",
             params![
                 note.id.to_string(),
                 note.title,
@@ -654,6 +982,7 @@ impl NoteStore for SqliteStore {
                 note.group_name,
                 note.readonly as i64,
                 note.sort_order,
+                note.purged_at.map(|d| d.to_rfc3339()),
             ],
         )
         .map_err(|e| StoreError::Database(e.to_string()))?;
@@ -678,7 +1007,7 @@ impl NoteStore for SqliteStore {
         let mut note = self
             .get_note(id)?
             .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
-        if !note.is_deleted() {
+        if !note.is_deleted() || note.is_purged() {
             return Err(StoreError::Invalid(id.to_string()));
         }
         note.restore();
@@ -694,7 +1023,7 @@ impl NoteStore for SqliteStore {
     }
 
     fn purge_note(&self, id: Uuid) -> Result<(), StoreError> {
-        let note = self
+        let mut note = self
             .get_note(id)?
             .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
         if !note.is_deleted() {
@@ -716,8 +1045,6 @@ impl NoteStore for SqliteStore {
             params![id.to_string()],
         )
         .map_err(|e| StoreError::Database(e.to_string()))?;
-        conn.execute("DELETE FROM notes WHERE id = ?1", params![id.to_string()])
-            .map_err(|e| StoreError::Database(e.to_string()))?;
         drop(conn);
         for att in attachments {
             let abs = self.attachment_absolute_path(&att);
@@ -725,7 +1052,8 @@ impl NoteStore for SqliteStore {
         }
         let dir = attachments_dir(&self.data_dir).join(id.to_string());
         let _ = fs::remove_dir(dir);
-        Ok(())
+        note.purge();
+        self.upsert_note(&note)
     }
 
     fn list_attachments(&self, note_id: Uuid) -> Result<Vec<Attachment>, StoreError> {
@@ -959,38 +1287,53 @@ impl NoteStore for SqliteStore {
             .conn
             .lock()
             .map_err(|e| StoreError::Database(e.to_string()))?;
-        conn.query_row(
-            "SELECT device_id, server_url, username, password, font_family, font_size, language, line_height, theme FROM settings WHERE id = 1",
-            [],
-            |row| {
-                let mut settings = AppSettings {
-                    device_id: Uuid::parse_str(&row.get::<_, String>(0)?).map_err(|e| {
-                        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            e.to_string(),
-                        )))
-                    })?,
-                    server_url: row.get(1)?,
-                    username: row.get(2)?,
-                    password: row.get(3)?,
-                    font_family: row.get(4)?,
-                    font_size: row.get(5)?,
-                    language: row.get(6)?,
-                    line_height: row.get(7)?,
-                    theme: row.get(8)?,
-                };
-                settings.clamp_font_size();
-                settings.clamp_line_height();
-                Ok(settings)
-            },
-        )
-        .map_err(|e| StoreError::Database(e.to_string()))
+        let row = conn
+            .query_row(
+                "SELECT device_id, server_url, username, password, font_family, font_size, language, line_height, theme FROM settings WHERE id = 1",
+                [],
+                |row| {
+                    let mut settings = AppSettings {
+                        device_id: Uuid::parse_str(&row.get::<_, String>(0)?).map_err(|e| {
+                            rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                e.to_string(),
+                            )))
+                        })?,
+                        server_url: row.get(1)?,
+                        username: row.get(2)?,
+                        password: String::new(),
+                        font_family: row.get(4)?,
+                        font_size: row.get(5)?,
+                        language: row.get(6)?,
+                        line_height: row.get(7)?,
+                        theme: row.get(8)?,
+                    };
+                    settings.clamp_font_size();
+                    settings.clamp_line_height();
+                    Ok((settings, row.get::<_, String>(3)?))
+                },
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        drop(conn);
+        let (mut settings, sqlite_password) = row;
+        settings.password = secrets::load_password(&self.data_dir, &sqlite_password)?;
+        if !sqlite_password.is_empty() {
+            secrets::store_password(&self.data_dir, &settings.password)?;
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| StoreError::Database(e.to_string()))?;
+            conn.execute("UPDATE settings SET password = '' WHERE id = 1", [])
+                .map_err(|e| StoreError::Database(e.to_string()))?;
+        }
+        Ok(settings)
     }
 
     fn save_settings(&self, settings: &AppSettings) -> Result<(), StoreError> {
         let mut settings = settings.clone();
         settings.clamp_font_size();
         settings.clamp_line_height();
+        secrets::store_password(&self.data_dir, &settings.password)?;
         let conn = self
             .conn
             .lock()
@@ -1001,7 +1344,7 @@ impl NoteStore for SqliteStore {
                 settings.device_id.to_string(),
                 settings.server_url,
                 settings.username,
-                settings.password,
+                "",
                 settings.font_family,
                 settings.font_size,
                 settings.language,
@@ -1221,10 +1564,12 @@ mod tests {
         store.soft_delete_note(note.id).unwrap();
 
         store.purge_note(note.id).unwrap();
-        assert!(store.get_note(note.id).unwrap().is_none());
+        let tombstone = store.get_note(note.id).unwrap().unwrap();
+        assert!(tombstone.is_purged());
         assert!(store.list_attachments(note.id).unwrap().is_empty());
         assert!(store.get_window_state(note.id).unwrap().is_none());
         assert!(!path.exists());
         assert!(store.list_deleted_notes().unwrap().is_empty());
+        assert!(store.list_notes().unwrap().is_empty());
     }
 }

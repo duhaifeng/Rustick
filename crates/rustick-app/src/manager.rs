@@ -41,6 +41,9 @@ pub struct ManagerState {
     pub settings: AppSettings,
     pub settings_dirty: bool,
     pub status: Option<String>,
+    pub sync_busy: bool,
+    pub sync_connected: bool,
+    pub last_sync_at: Option<chrono::DateTime<chrono::Utc>>,
     pub settings_open: bool,
     settings_tab: SettingsTab,
     about_icon: Option<egui::TextureHandle>,
@@ -77,6 +80,9 @@ impl ManagerState {
             settings,
             settings_dirty: false,
             status: None,
+            sync_busy: false,
+            sync_connected: false,
+            last_sync_at: None,
             settings_open: false,
             settings_tab: SettingsTab::General,
             about_icon: None,
@@ -933,7 +939,9 @@ fn show_group(
                     } else if state.rename_from.as_deref() == Some(name) {
                         state.rename_text.clone_from(&text);
                     }
-                    let esc = edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    let esc = edit.has_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                        && !crate::sticky::ime_composing(ui.ctx());
                     let enter = edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     let on_disband = show_disband
                         && ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| {
@@ -1299,7 +1307,9 @@ fn show_preview(
     if title.gained_focus() {
         state.title_origin.clone_from(&state.edit_title);
     }
-    let title_esc = title.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let title_esc = title.has_focus()
+        && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        && !crate::sticky::ime_composing(ui.ctx());
     let title_enter = title.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
     if title_esc {
         state.edit_title.clone_from(&state.title_origin);
@@ -1532,7 +1542,9 @@ fn show_preview(
     } else if changed {
         state.edit_body = parts_to_body(&parts);
     }
-    if !locked {
+    if crate::sticky::ime_composing(&ctx) {
+        state.format_bar.saved = None;
+    } else if !locked {
         if let Some(saved) = live_selection
             .clone()
             .or_else(|| state.format_bar.saved.clone())
@@ -1602,8 +1614,8 @@ pub fn show_settings_viewport(
         ViewportId::from_hash_of("rustick-settings"),
         ViewportBuilder::default()
             .with_title(tr("Rustick 设置", "Rustick Settings"))
-            .with_inner_size([440.0, 430.0])
-            .with_min_inner_size([420.0, 420.0]),
+            .with_inner_size([460.0, 560.0])
+            .with_min_inner_size([440.0, 500.0]),
         |ctx, _| {
             crate::sticky::fix_ime_commit(ctx);
             if ctx.input(|i| i.viewport().close_requested()) {
@@ -1821,9 +1833,12 @@ pub fn show_settings_viewport(
                     }
                     SettingsTab::Sync => {
                         ui.label(
-                            RichText::new(tr("自建服务器账号 — 当前版本不会联网。", "Self-hosted server account. This version never goes online."))
-                                .color(palette().muted)
-                                .size(12.5),
+                            RichText::new(tr(
+                                "连接自建服务器后，便签会在多台设备之间同步。窗口位置仍只保存在本机。",
+                                "Connect to your server to sync notes across devices. Window positions stay local.",
+                            ))
+                            .color(palette().muted)
+                            .size(12.5),
                         );
                         ui.add_space(12.0);
 
@@ -1836,7 +1851,7 @@ pub fn show_settings_viewport(
                                 changed |= ui
                                     .add(
                                         egui::TextEdit::singleline(&mut state.settings.server_url)
-                                            .hint_text("https://sync.example.com")
+                                            .hint_text("http://127.0.0.1:8787")
                                             .margin(Margin::symmetric(10, 6))
                                             .desired_width(f32::INFINITY),
                                     )
@@ -1877,6 +1892,27 @@ pub fn show_settings_viewport(
                             state.status = None;
                         }
 
+                        ui.add_space(10.0);
+                        let status_text = if state.sync_busy {
+                            tr("正在同步…", "Syncing…").to_string()
+                        } else if state.sync_connected {
+                            tr("已连接", "Connected").to_string()
+                        } else {
+                            tr("未连接", "Not connected").to_string()
+                        };
+                        ui.label(RichText::new(status_text).color(palette().muted).size(12.5));
+                        if let Some(last) = state.last_sync_at {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} {}",
+                                    tr("上次同步", "Last sync"),
+                                    last.format("%Y-%m-%d %H:%M:%S")
+                                ))
+                                .color(palette().muted)
+                                .size(12.0),
+                            );
+                        }
+
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
                             if ui
@@ -1894,10 +1930,47 @@ pub fn show_settings_viewport(
                                     Err(e) => state.status = Some(format!("{}: {e}", tr("保存失败", "Save failed"))),
                                 }
                             }
-                            if let Some(status) = &state.status {
-                                ui.label(RichText::new(status).color(palette().muted));
+                            if ui
+                                .add_enabled(
+                                    !state.sync_busy,
+                                    egui::Button::new(tr("注册", "Register")).min_size(Vec2::new(72.0, 28.0)),
+                                )
+                                .clicked()
+                            {
+                                actions.push(AppAction::RegisterSync);
+                            }
+                            if ui
+                                .add_enabled(
+                                    !state.sync_busy,
+                                    egui::Button::new(tr("连接", "Connect")).min_size(Vec2::new(72.0, 28.0)),
+                                )
+                                .clicked()
+                            {
+                                actions.push(AppAction::ConnectSync);
+                            }
+                            if ui
+                                .add_enabled(
+                                    !state.sync_busy && state.sync_connected,
+                                    egui::Button::new(tr("立即同步", "Sync now")).min_size(Vec2::new(88.0, 28.0)),
+                                )
+                                .clicked()
+                            {
+                                actions.push(AppAction::SyncNow);
+                            }
+                            if ui
+                                .add_enabled(
+                                    !state.sync_busy && state.sync_connected,
+                                    egui::Button::new(tr("断开", "Disconnect")).min_size(Vec2::new(72.0, 28.0)),
+                                )
+                                .clicked()
+                            {
+                                actions.push(AppAction::DisconnectSync);
                             }
                         });
+                        if let Some(status) = &state.status {
+                            ui.add_space(8.0);
+                            ui.label(RichText::new(status).color(palette().muted));
+                        }
                     }
                     SettingsTab::About => {
                         let icon = state.about_icon.get_or_insert_with(|| {

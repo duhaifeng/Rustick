@@ -1,6 +1,6 @@
 # Rustick
 
-跨平台桌面便签（Ubuntu / macOS / Windows），原生 Rust + egui，本地 SQLite 存储。第一版离线可用；二期计划支持自建服务器同步。
+跨平台桌面便签（Ubuntu / macOS / Windows），原生 Rust + egui，本地 SQLite 存储。默认可离线使用；配置自建服务器后可在多台设备之间同步。
 
 ## 功能（Phase 1）
 
@@ -9,6 +9,7 @@
 - Markdown 正文 + 图片附件（`attachment://`）
 - 自动保存；重启恢复上次打开的便签
 - 数据模型预留 `revision` / 软删除，便于二期同步
+- 设置里可注册/连接自建服务器，同步便签、附件、分组和回收站
 
 ## 开发
 
@@ -23,6 +24,8 @@ sudo apt-get install build-essential pkg-config libgtk-3-dev libayatana-appindic
 ```bash
 cargo test --workspace --locked
 ./restart.sh                 # 调试构建并启动
+cargo run -p rustick-server -- --bind 127.0.0.1:8787   # 自建同步服务
+RUSTICK_DATA_DIR=/tmp/rustick-a ./target/debug/rustick   # 独立数据目录，便于本机多开
 ./restart.sh --release       # 发布构建并启动
 RUSTICK_X11=1 ./restart.sh --release   # 强制 X11（GNOME Wayland 下给 wmctrl 用）
 ```
@@ -59,9 +62,11 @@ GUI 冒烟（无需鼠标注入）：
 ## 仓库结构
 
 ```
-crates/rustick-core   # 模型与 NoteStore trait
-crates/rustick-store  # SQLite + 附件文件
-crates/rustick-app    # egui UI / 托盘 / 多窗口
+crates/rustick-core    # 模型与 NoteStore trait
+crates/rustick-store   # SQLite + 附件文件
+crates/rustick-sync    # 同步客户端
+crates/rustick-server  # 自建同步服务（SQLite）
+crates/rustick-app     # egui UI / 托盘 / 多窗口
 packaging/            # 图标等打包资源
 ```
 

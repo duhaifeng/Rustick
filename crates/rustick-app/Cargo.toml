@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 rustick-core = { workspace = true }
 rustick-store = { workspace = true }
+rustick-sync = { workspace = true }
 chrono = { workspace = true }
 eframe = { workspace = true }
 egui = { workspace = true }

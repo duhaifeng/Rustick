@@ -38,6 +38,17 @@ impl NoteColor {
     }
 }
 
+fn color_fingerprint(color: NoteColor) -> String {
+    match color {
+        NoteColor::Yellow => "yellow".into(),
+        NoteColor::Blue => "blue".into(),
+        NoteColor::Pink => "pink".into(),
+        NoteColor::Green => "green".into(),
+        NoteColor::Gray => "gray".into(),
+        NoteColor::Custom(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+    }
+}
+
 impl Default for NoteColor {
     fn default() -> Self {
         NoteColor::Yellow
@@ -65,6 +76,9 @@ pub struct Note {
     /// Position inside `group_name`. Smaller values appear first.
     #[serde(default)]
     pub sort_order: i64,
+    /// Permanent delete tombstone. Hidden from trash after sync can observe it.
+    #[serde(default)]
+    pub purged_at: Option<DateTime<Utc>>,
 }
 
 impl Note {
@@ -85,6 +99,7 @@ impl Note {
             group_name: String::new(),
             readonly: false,
             sort_order: 0,
+            purged_at: None,
         }
     }
 
@@ -106,9 +121,43 @@ impl Note {
         self.deleted_at.is_some()
     }
 
+    pub fn is_purged(&self) -> bool {
+        self.purged_at.is_some()
+    }
+
     pub fn restore(&mut self) {
         self.deleted_at = None;
+        self.purged_at = None;
         self.touch();
+    }
+
+    pub fn purge(&mut self) {
+        let now = Utc::now();
+        if self.deleted_at.is_none() {
+            self.deleted_at = Some(now);
+        }
+        self.purged_at = Some(now);
+        self.touch();
+    }
+
+    /// Stable payload used to detect local edits since the last successful sync.
+    pub fn sync_fingerprint(&self) -> String {
+        format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            self.title,
+            self.body,
+            color_fingerprint(self.color),
+            self.opacity,
+            self.pinned,
+            self.collapsed,
+            self.revision,
+            self.deleted_at.map(|d| d.to_rfc3339()).unwrap_or_default(),
+            self.purged_at.map(|d| d.to_rfc3339()).unwrap_or_default(),
+            self.group_name,
+            self.readonly,
+            self.sort_order,
+            self.updated_at.to_rfc3339(),
+        )
     }
 
     pub fn attachment_markdown(attachment_id: Uuid, alt: &str) -> String {
@@ -182,7 +231,7 @@ pub struct AppSettings {
     pub device_id: Uuid,
     pub server_url: String,
     pub username: String,
-    /// Phase 1: stored as plain local placeholder; Phase 2 should use OS keyring.
+    /// In-memory only after load; persisted via OS keyring or encrypted local fallback.
     pub password: String,
     /// Empty means the platform default UI font.
     pub font_family: String,
@@ -258,6 +307,9 @@ mod tests {
         n.restore();
         assert!(!n.is_deleted());
         assert!(n.revision >= 3);
+        n.purge();
+        assert!(n.is_deleted());
+        assert!(n.is_purged());
     }
 
     #[test]

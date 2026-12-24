@@ -7,9 +7,12 @@ description = "SQLite storage for Rustick"
 
 [dependencies]
 rustick-core = { workspace = true }
+aes-gcm = { workspace = true }
 chrono = { workspace = true }
 directories = { workspace = true }
 hex = { workspace = true }
+keyring = { workspace = true }
+rand = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

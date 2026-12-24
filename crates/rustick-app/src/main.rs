@@ -6,6 +6,7 @@ mod macos;
 mod manager;
 mod md;
 mod sticky;
+mod sync;
 mod theme;
 mod tray;
 

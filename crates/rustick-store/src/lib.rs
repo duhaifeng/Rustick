@@ -1,6 +1,7 @@
 //! SQLite-backed storage for Rustick.
 
 pub mod paths;
+mod secrets;
 pub mod sqlite;
 mod transfer;
 

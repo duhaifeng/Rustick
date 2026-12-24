@@ -149,7 +149,15 @@ pub fn show_markdown_editor(
         };
         theme::layout_visible(ui, &view, wrap_width, ink)
     };
+    // 组字中的拼音会被文本框标成选区，这里改成淡底色，看起来更像未上屏文字。
+    let previous_selection = ui.visuals().selection;
+    if crate::sticky::ime_composing(ui.ctx()) {
+        let visuals = ui.visuals_mut();
+        visuals.selection.bg_fill = ink.gamma_multiply(0.10);
+        visuals.selection.stroke = egui::Stroke::new(1.0_f32, ink.gamma_multiply(0.45));
+    }
     let output = edit.layouter(&mut layouter).show(ui);
+    ui.visuals_mut().selection = previous_selection;
     if output.response.changed() && visible != parsed.visible {
         *source = md::replace_visible(source, &visible);
         changed = true;
@@ -181,7 +189,8 @@ pub fn show_markdown_editor(
             }
         }
     }
-    if interactive && output.response.has_focus() {
+    let composing = crate::sticky::ime_composing(ui.ctx());
+    if interactive && output.response.has_focus() && !composing {
         let before = source.clone();
         apply_shortcuts(ui, source, 0, &output);
         if *source != before {
@@ -198,7 +207,7 @@ pub fn show_markdown_editor(
         })
         .unwrap_or(visible.chars().count());
     let mut selection = None;
-    if interactive {
+    if interactive && !composing {
         if let Some(range) = output.cursor_range {
             let sorted = range.as_sorted_char_range();
             if sorted.start != sorted.end {
@@ -1025,6 +1034,150 @@ mod tests {
         assert!(history.undo(&mut source));
         assert_eq!(source, "");
         assert!(!history.undo(&mut source));
+    }
+
+    fn run_ime_editor(
+        ctx: &egui::Context,
+        edit_id: egui::Id,
+        source: &mut String,
+        events: Vec<egui::Event>,
+    ) -> super::MdEditorOut {
+        let mut out = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 200.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                crate::sticky::fix_ime_commit(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    out = Some(super::show_markdown_editor(
+                        ui,
+                        edit_id,
+                        0,
+                        source,
+                        egui::Color32::BLACK,
+                        4,
+                        Some(egui::vec2(360.0, 120.0)),
+                        None,
+                        true,
+                        egui::Margin::same(8),
+                    ));
+                });
+            },
+        );
+        out.expect("editor output")
+    }
+
+    #[test]
+    fn ime_preedit_is_not_treated_as_a_text_selection() {
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let edit_id = egui::Id::new("ime-preedit-selection");
+        let mut source = String::new();
+        ctx.memory_mut(|mem| mem.request_focus(edit_id));
+        run_ime_editor(&ctx, edit_id, &mut source, vec![]);
+        let out = run_ime_editor(
+            &ctx,
+            edit_id,
+            &mut source,
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Enabled),
+                egui::Event::Ime(egui::ImeEvent::Preedit("nihao".into())),
+            ],
+        );
+        assert_eq!(source, "nihao");
+        assert!(
+            out.selection.is_none(),
+            "composing pinyin should not open the format bar"
+        );
+    }
+
+    #[test]
+    fn ime_cancel_clears_uncommitted_pinyin() {
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let edit_id = egui::Id::new("ime-cancel-pinyin");
+        let mut source = String::new();
+        ctx.memory_mut(|mem| mem.request_focus(edit_id));
+        run_ime_editor(&ctx, edit_id, &mut source, vec![]);
+        run_ime_editor(
+            &ctx,
+            edit_id,
+            &mut source,
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Enabled),
+                egui::Event::Ime(egui::ImeEvent::Preedit("nihao".into())),
+            ],
+        );
+        assert_eq!(source, "nihao");
+        // macOS 取消组字时，egui-winit 只送 Disabled，不送空 Preedit。
+        run_ime_editor(
+            &ctx,
+            edit_id,
+            &mut source,
+            vec![egui::Event::Ime(egui::ImeEvent::Disabled)],
+        );
+        assert_eq!(source, "", "Esc should drop uncommitted pinyin");
+    }
+
+    #[test]
+    fn mouse_selection_still_opens_format_target() {
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let edit_id = egui::Id::new("ime-real-selection");
+        let mut source = "hello".to_string();
+        ctx.memory_mut(|mem| mem.request_focus(edit_id));
+        run_ime_editor(&ctx, edit_id, &mut source, vec![]);
+        if let Some(mut state) = egui::TextEdit::load_state(&ctx, edit_id) {
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(5),
+            )));
+            egui::TextEdit::store_state(&ctx, edit_id, state);
+        }
+        let out = run_ime_editor(&ctx, edit_id, &mut source, vec![]);
+        assert!(
+            out.selection
+                .as_ref()
+                .is_some_and(|selection| selection.start == 0 && selection.end == 5),
+            "{:?}",
+            out.selection
+        );
+    }
+
+    #[test]
+    fn ime_commit_replaces_pinyin_with_hanzi() {
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let edit_id = egui::Id::new("ime-commit-hanzi");
+        let mut source = String::new();
+        ctx.memory_mut(|mem| mem.request_focus(edit_id));
+        run_ime_editor(&ctx, edit_id, &mut source, vec![]);
+        run_ime_editor(
+            &ctx,
+            edit_id,
+            &mut source,
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Enabled),
+                egui::Event::Ime(egui::ImeEvent::Preedit("nihao".into())),
+            ],
+        );
+        run_ime_editor(
+            &ctx,
+            edit_id,
+            &mut source,
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Disabled),
+                egui::Event::Ime(egui::ImeEvent::Commit("你好".into())),
+                egui::Event::Ime(egui::ImeEvent::Disabled),
+            ],
+        );
+        assert_eq!(source, "你好");
     }
 
     #[test]
