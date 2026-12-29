@@ -140,6 +140,8 @@ impl ServerDb {
             )
             .optional()
             .map_err(|e| StoreError::Database(e.to_string()))?;
+        // 校验密码很慢，先放开锁，别的请求才不用等。
+        drop(conn);
         let Some((user_id, hash)) = row else {
             return Err(StoreError::Invalid("invalid username or password".into()));
         };
@@ -150,6 +152,7 @@ impl ServerDb {
         let mut bytes = [0u8; 32];
         OsRng.fill_bytes(&mut bytes);
         let token = hex::encode(bytes);
+        let conn = self.lock()?;
         conn.execute(
             "INSERT INTO tokens (token, user_id, created_at) VALUES (?1, ?2, ?3)",
             params![token, user_id, Utc::now().to_rfc3339()],
@@ -669,4 +672,33 @@ fn row_to_group(row: &rusqlite::Row<'_>) -> Result<GroupRecord, rusqlite::Error>
             )))
         })?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn password_check_does_not_block_other_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ServerDb::open(dir.path()).unwrap();
+        let user = db.register("alice", "secret1").unwrap();
+        let mut slowest = Duration::ZERO;
+        let login = std::thread::scope(|scope| {
+            let login = scope.spawn(|| {
+                let started = Instant::now();
+                db.login("alice", "secret1").unwrap();
+                started.elapsed()
+            });
+            while !login.is_finished() {
+                let started = Instant::now();
+                db.current_cursor(user).unwrap();
+                slowest = slowest.max(started.elapsed());
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            login.join().unwrap()
+        });
+        assert!(slowest < login / 2, "waited {slowest:?} during a {login:?} login");
+    }
 }

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
 use rustick_core::{
     AppSettings, Attachment, GroupRecord, Note, NoteColor, NoteStore, NoteSyncState, StoreError,
     SyncMeta, WindowState,
@@ -30,25 +30,20 @@ impl SqliteStore {
         fs::create_dir_all(attachments_dir(&data_dir))
             .map_err(|e| StoreError::Io(e.to_string()))?;
 
-        let conn = match Connection::open(db_path) {
-            Ok(c) => c,
-            Err(e) => {
-                // Backup unreadable/corrupt DB then recreate.
-                if db_path.exists() {
-                    let backup = db_path.with_extension(format!(
-                        "db.corrupt-{}",
-                        Utc::now().format("%Y%m%d%H%M%S")
-                    ));
-                    let _ = fs::rename(db_path, &backup);
-                }
-                Connection::open(db_path).map_err(|err| {
-                    StoreError::Database(format!("open failed ({e}); recreate failed ({err})"))
-                })?
-            }
-        };
-
+        let conn = Connection::open(db_path).map_err(|e| StoreError::Database(e.to_string()))?;
+        // SQLite 打开时不读文件，库损坏要到第一次读取才会报错，所以这里顺带读一次表结构。
         conn.pragma_update(None, "journal_mode", "WAL")
-            .map_err(|e| StoreError::Database(e.to_string()))?;
+            .and_then(|_| {
+                conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+            })
+            .map_err(|e| match e.sqlite_error_code() {
+                Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => {
+                    StoreError::Corrupt(e.to_string())
+                }
+                _ => StoreError::Database(e.to_string()),
+            })?;
         conn.busy_timeout(std::time::Duration::from_millis(5000))
             .map_err(|e| StoreError::Database(e.to_string()))?;
 
@@ -60,6 +55,31 @@ impl SqliteStore {
         store.migrate()?;
         store.ensure_settings()?;
         Ok(store)
+    }
+
+    /// 只在应用启动时调用：库损坏就改名备份并新建，返回备份路径。
+    /// 其他错误（权限、占用等）原样返回，不动原文件。
+    pub fn open_or_recover(db_path: &Path) -> Result<(Self, Option<PathBuf>), StoreError> {
+        match Self::open(db_path) {
+            Err(StoreError::Corrupt(_)) => {}
+            other => return other.map(|store| (store, None)),
+        }
+        let backup = db_path.with_extension(format!(
+            "db.corrupt-{}",
+            Utc::now().format("%Y%m%d%H%M%S")
+        ));
+        fs::rename(db_path, &backup).map_err(|e| StoreError::Io(e.to_string()))?;
+        // WAL 里可能还有没合并的内容，要跟着备份走，也不能留给新库。
+        for suffix in ["-wal", "-shm"] {
+            let mut from = db_path.as_os_str().to_owned();
+            from.push(suffix);
+            let mut to = backup.as_os_str().to_owned();
+            to.push(suffix);
+            if Path::new(&from).exists() {
+                fs::rename(&from, &to).map_err(|e| StoreError::Io(e.to_string()))?;
+            }
+        }
+        Ok((Self::open(db_path)?, Some(backup)))
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -1630,5 +1650,42 @@ mod tests {
         assert!(!path.exists());
         assert!(store.list_deleted_notes().unwrap().is_empty());
         assert!(store.list_notes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn corrupt_database_is_backed_up_and_recreated() {
+        let dir = tempfile::tempdir().unwrap();
+        // 一种是整个文件都不是数据库，一种是文件头正常但表结构页坏了。
+        let garbage = dir.path().join("garbage.db");
+        fs::write(&garbage, vec![0x5a; 8192]).unwrap();
+        let broken = dir.path().join("broken.db");
+        drop(SqliteStore::open(&broken).unwrap());
+        let mut bytes = fs::read(&broken).unwrap();
+        bytes[100..4096].fill(0xff);
+        fs::write(&broken, &bytes).unwrap();
+
+        for path in [garbage, broken] {
+            let before = fs::read(&path).unwrap();
+            // 同步线程也会调用 open，它只能报错，不能挪走界面正在用的库。
+            assert!(SqliteStore::open(&path).is_err());
+            assert_eq!(fs::read(&path).unwrap(), before);
+
+            let (store, backup) = SqliteStore::open_or_recover(&path).unwrap();
+            assert_eq!(fs::read(backup.unwrap()).unwrap(), before);
+            store.upsert_note(&Note::new("new")).unwrap();
+            drop(store);
+            let (store, backup) = SqliteStore::open_or_recover(&path).unwrap();
+            assert!(backup.is_none());
+            assert_eq!(store.list_notes().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn unopenable_path_is_not_treated_as_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        fs::create_dir(&path).unwrap();
+        assert!(SqliteStore::open_or_recover(&path).is_err());
+        assert!(path.is_dir(), "path was moved away");
     }
 }

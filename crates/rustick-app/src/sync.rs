@@ -62,7 +62,11 @@ impl SyncWorker {
     pub fn poll(&self) -> Option<SyncEvent> {
         match self.rx.try_recv() {
             Ok(event) => Some(event),
-            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => None,
+            Err(TryRecvError::Empty) => None,
+            // 线程没发结果就退出（崩溃），要报失败，否则界面会一直停在“正在同步”。
+            Err(TryRecvError::Disconnected) => Some(SyncEvent::Failed {
+                message: "sync stopped unexpectedly".into(),
+            }),
         }
     }
 }
@@ -97,6 +101,10 @@ impl LiveWatch {
                     break;
                 }
                 let _ = result;
+                // 这次连上过，说明服务器可用，重新从 1 秒开始等。
+                if saw_cursor {
+                    delay = 1;
+                }
                 let _ = tx.send(LiveEvent::Reconnecting);
                 for _ in 0..delay.saturating_mul(10) {
                     if stop_flag.load(Ordering::Relaxed) {
@@ -289,5 +297,48 @@ mod tests {
         assert!(store.get_note(theirs.id).unwrap().is_some());
         run_command(&other_db, &settings, SyncCommand::SyncNow);
         assert!(other.get_note(mine.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn crashed_worker_reports_failure() {
+        let (tx, rx) = mpsc::channel();
+        let worker = SyncWorker { rx };
+        assert!(worker.poll().is_none());
+        drop(tx);
+        assert!(matches!(worker.poll(), Some(SyncEvent::Failed { .. })));
+    }
+
+    #[test]
+    fn reconnect_delay_resets_after_a_successful_connection() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = SyncConfig {
+            server_url: format!("http://{}", listener.local_addr().unwrap()),
+            username: "alice".into(),
+            password: String::new(),
+            token: "token".into(),
+            device_id: Default::default(),
+        };
+        let (tx, connected) = mpsc::channel();
+        // 每次都连接成功、推一次 cursor，然后断开。
+        thread::spawn(move || {
+            for conn in listener.incoming() {
+                let mut conn = conn.unwrap();
+                let _ = conn.read(&mut [0u8; 4096]);
+                let _ = conn.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: 1\n\n",
+                );
+                if tx.send(()).is_err() {
+                    break;
+                }
+            }
+        });
+        let _watch = LiveWatch::start(config);
+        let started = std::time::Instant::now();
+        for _ in 0..4 {
+            connected.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        // 每次等 1 秒共约 3 秒；不重置则是 1+2+4 秒。
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
     }
 }

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use eframe::egui::{self, ViewportCommand};
 use rustick_core::{Note, NoteStore, WindowState};
@@ -62,7 +63,12 @@ pub struct RustickApp {
 }
 
 impl RustickApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, store: SqliteStore) -> Self {
+    /// `db_backup`：启动时发现数据库损坏，旧库备份到的位置。
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        store: SqliteStore,
+        db_backup: Option<PathBuf>,
+    ) -> Self {
         let settings = store.get_settings().unwrap_or_default();
         // rustick-app/src/i18n.rs set_language，要早于托盘和菜单的创建
         crate::i18n::set_language(&settings.language);
@@ -96,7 +102,13 @@ impl RustickApp {
             tray,
             first_frame: true,
             quit: false,
-            status: None,
+            status: db_backup.map(|path| {
+                tr(
+                    "数据库已损坏，已新建空库。旧文件备份在：{}",
+                    "The database was corrupted, so a new one was created. Old file: {}",
+                )
+                .replace("{}", &path.display().to_string())
+            }),
             smoke_actions,
             smoke_done: false,
             sync_worker: None,
@@ -186,7 +198,10 @@ impl RustickApp {
             let notes = self.store.list_notes().unwrap_or_default();
             if notes.is_empty() {
                 self.create_note(true);
-                self.status = Some(tr("已创建一张新便签，可从托盘继续新建。", "Created a new note. Use the tray icon to add more.").into());
+                // 库损坏后也会走到这里，不能盖掉备份位置的提示。
+                if self.status.is_none() {
+                    self.status = Some(tr("已创建一张新便签，可从托盘继续新建。", "Created a new note. Use the tray icon to add more.").into());
+                }
             }
             return;
         }

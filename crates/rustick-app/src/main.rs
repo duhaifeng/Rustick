@@ -18,7 +18,8 @@ fn main() -> eframe::Result {
     let data_dir = default_data_dir().expect("resolve data dir");
     std::fs::create_dir_all(&data_dir).expect("create data dir");
     let db_path = default_db_path().expect("resolve db path");
-    let store = SqliteStore::open(&db_path).expect("open database");
+    // rustick-store/src/sqlite.rs SqliteStore::open_or_recover
+    let (store, db_backup) = SqliteStore::open_or_recover(&db_path).expect("open database");
 
     // GNOME Wayland 不向 fcitx5 提供 input-method 协议，原生 Wayland 窗口无法用 fcitx5 输入中文。
     // 检测到 fcitx 时改走 XWayland（XIM）；设置 RUSTICK_WAYLAND=1 可强制使用原生 Wayland。
@@ -60,6 +61,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Rustick",
         options,
-        Box::new(|cc| Ok(Box::new(RustickApp::new(cc, store)))),
+        Box::new(|cc| Ok(Box::new(RustickApp::new(cc, store, db_backup)))),
     )
 }

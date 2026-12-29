@@ -8,6 +8,8 @@ use crate::model::{AppSettings, Attachment, Note, WindowState};
 pub enum StoreError {
     #[error("database error: {0}")]
     Database(String),
+    #[error("database is corrupted: {0}")]
+    Corrupt(String),
     #[error("io error: {0}")]
     Io(String),
     #[error("not found: {0}")]
