@@ -33,6 +33,7 @@ enum DropTarget {
     /// 空字符串表示默认分组。
     Group(String),
     NewGroup,
+    Trash,
 }
 
 pub struct ManagerState {
@@ -545,12 +546,14 @@ pub fn show_manager(
                         {
                             actions.push(AppAction::SyncNow);
                         }
-                        if trash_button(ui, deleted.len()).clicked() {
+                        let trash = trash_button(ui, deleted.len());
+                        if trash.clicked() {
                             state.trash_open = true;
                             state.dragging = None;
                             state.selected = deleted.first().map(|n| n.id);
                             state.edit_note = None;
                         }
+                        state.drop_targets.push((trash.rect, DropTarget::Trash));
                         zone
                     })
                     .inner;
@@ -618,7 +621,9 @@ pub fn show_manager(
         let note = notes.iter().find(|n| n.id == id);
         let hit = pos.and_then(|p| {
             state.drop_targets.iter().rev().find(|(rect, target)| {
-                rect.contains(p) && (matches!(target, DropTarget::NewGroup) || viewport.contains(p))
+                rect.contains(p)
+                    && (matches!(target, DropTarget::NewGroup | DropTarget::Trash)
+                        || viewport.contains(p))
             })
         });
         if let (Some(pos), Some(note)) = (pos, note) {
@@ -647,7 +652,7 @@ pub fn show_manager(
         });
         if let Some((rect, target)) = hit {
             if !same_group_reorder {
-                let clip = if matches!(target, DropTarget::NewGroup) {
+                let clip = if matches!(target, DropTarget::NewGroup | DropTarget::Trash) {
                     ui.clip_rect()
                 } else {
                     viewport
@@ -701,6 +706,9 @@ pub fn show_manager(
                 (Some(DropTarget::NewGroup), Some(_)) => {
                     state.new_group_for = Some(id);
                     state.new_group_name.clear();
+                }
+                (Some(DropTarget::Trash), Some(_)) => {
+                    actions.push(AppAction::DeleteNote(id));
                 }
                 _ => {}
             }
