@@ -1157,6 +1157,21 @@ fn mark_dirty(state: &mut StickyUiState) {
 }
 
 pub fn flush_note(store: &SqliteStore, state: &mut StickyUiState) {
+    // 库里的版本变了，说明后台同步写入了别的设备的修改：本地内容另存为冲突副本，不直接覆盖。
+    if let Ok(Some(saved)) = store.get_note(state.note.id) {
+        if saved.updated_at != state.note.updated_at {
+            // rustick-sync/src/lib.rs make_conflict_copy
+            match rustick_sync::make_conflict_copy(store, &state.note) {
+                Ok(_) => {
+                    state.note = saved;
+                    state.dirty = false;
+                    state.error = None;
+                }
+                Err(e) => state.error = Some(format!("{}: {e}", tr("保存失败", "Save failed"))),
+            }
+            return;
+        }
+    }
     state.note.touch();
     match store.upsert_note(&state.note) {
         Ok(()) => {
@@ -1366,8 +1381,17 @@ pub(crate) fn remove_forgotten_attachments(
             from = end;
         }
     }
-    for att in store.list_attachments(note_id).unwrap_or_default() {
-        if !keep.contains(&att.id) {
+    let mut forgotten = store.list_attachments(note_id).unwrap_or_default();
+    forgotten.retain(|att| !keep.contains(&att.id));
+    if forgotten.is_empty() {
+        return;
+    }
+    // 后台同步先写库，界面上的正文可能还是旧的，库里仍引用的图片不能删。
+    let Ok(Some(saved)) = store.get_note(note_id) else {
+        return;
+    };
+    for att in forgotten {
+        if !saved.body.contains(&att.id.to_string()) {
             // rustick-core/src/store.rs NoteStore::remove_attachment
             let _ = store.remove_attachment(att.id);
         }
@@ -1894,6 +1918,8 @@ mod tests {
         clamp_preview_zoom, decode_preview, insert_image_markdown, parse_body_parts,
         preview_slider_from_zoom, preview_zoom_from_slider, remove_image_markdown, BodyPart,
     };
+    use rustick_core::{Note, NoteStore};
+    use rustick_store::SqliteStore;
     use uuid::Uuid;
 
     #[test]
@@ -2094,6 +2120,55 @@ mod tests {
             );
         }
         assert_eq!(icon, egui::CursorIcon::Text);
+    }
+
+    #[test]
+    fn saving_over_a_synced_change_keeps_both_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("t.db")).unwrap();
+        let mut note = Note::new("会议");
+        note.body = "初稿".into();
+        store.upsert_note(&note).unwrap();
+        let mut state = super::StickyUiState::from_note(note.clone());
+
+        // 便签开着时，后台同步把别的设备的修改写进了库。
+        note.body = "远端修改".into();
+        note.touch();
+        store.upsert_note(&note).unwrap();
+        state.note.body = "本地修改".into();
+        state.dirty = true;
+        super::flush_note(&store, &mut state);
+
+        assert!(!state.dirty);
+        assert_eq!(state.note.body, "远端修改");
+        let bodies: Vec<_> = store.list_notes().unwrap().into_iter().map(|n| n.body).collect();
+        assert_eq!(bodies.len(), 2, "{bodies:?}");
+        assert!(bodies.contains(&"远端修改".to_string()), "{bodies:?}");
+        assert!(bodies.contains(&"本地修改".to_string()), "{bodies:?}");
+
+        state.note.body = "继续编辑".into();
+        super::flush_note(&store, &mut state);
+        assert_eq!(store.get_note(note.id).unwrap().unwrap().body, "继续编辑");
+        assert_eq!(store.list_notes().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn synced_image_survives_while_an_old_body_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("t.db")).unwrap();
+        let mut note = Note::new("图");
+        store.upsert_note(&note).unwrap();
+        let att = store.add_attachment(note.id, "a.png", "image/png", b"img").unwrap();
+        note.body = Note::attachment_markdown(att.id, "a.png");
+        store.upsert_note(&note).unwrap();
+
+        super::remove_forgotten_attachments(&store, note.id, "旧正文", &[]);
+        assert_eq!(store.list_attachments(note.id).unwrap().len(), 1);
+
+        note.body.clear();
+        store.upsert_note(&note).unwrap();
+        super::remove_forgotten_attachments(&store, note.id, "", &[]);
+        assert!(store.list_attachments(note.id).unwrap().is_empty());
     }
 
     #[test]

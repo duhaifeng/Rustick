@@ -149,6 +149,10 @@ impl SqliteStore {
                 synced_revision INTEGER NOT NULL,
                 synced_fingerprint TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS deleted_attachments (
+                id TEXT PRIMARY KEY NOT NULL
+            );
             "#,
         )
         .map_err(|e| StoreError::Database(e.to_string()))?;
@@ -669,6 +673,50 @@ impl SqliteStore {
         }
     }
 
+    /// 换服务器或账号后，之前的同步记录不再有效，全部便签要重新比对上传。
+    pub fn clear_note_sync(&self) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        conn.execute("DELETE FROM note_sync", [])
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    /// 本机删掉、还没通知服务器的附件。
+    pub fn list_deleted_attachments(&self) -> Result<Vec<Uuid>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let mut stmt = conn
+            .prepare("SELECT id FROM deleted_attachments")
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let id = row.map_err(|e| StoreError::Database(e.to_string()))?;
+            out.push(Uuid::parse_str(&id).map_err(|e| StoreError::Invalid(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn clear_deleted_attachment(&self, id: Uuid) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        conn.execute(
+            "DELETE FROM deleted_attachments WHERE id = ?1",
+            params![id.to_string()],
+        )
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+        Ok(())
+    }
+
     fn ensure_settings(&self) -> Result<(), StoreError> {
         let conn = self
             .conn
@@ -1036,6 +1084,11 @@ impl NoteStore for SqliteStore {
             .lock()
             .map_err(|e| StoreError::Database(e.to_string()))?;
         conn.execute(
+            "INSERT OR IGNORE INTO deleted_attachments (id) SELECT id FROM attachments WHERE note_id = ?1",
+            params![id.to_string()],
+        )
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+        conn.execute(
             "DELETE FROM attachments WHERE note_id = ?1",
             params![id.to_string()],
         )
@@ -1178,6 +1231,12 @@ impl NoteStore for SqliteStore {
         let Some(relative) = relative else {
             return Err(StoreError::NotFound(id.to_string()));
         };
+        // 记下来等同步时通知服务器，不能靠“本地没有”推断是本机删的。
+        conn.execute(
+            "INSERT OR IGNORE INTO deleted_attachments (id) VALUES (?1)",
+            params![id.to_string()],
+        )
+        .map_err(|e| StoreError::Database(e.to_string()))?;
         conn.execute(
             "DELETE FROM attachments WHERE id = ?1",
             params![id.to_string()],

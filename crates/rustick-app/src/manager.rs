@@ -55,6 +55,8 @@ pub struct ManagerState {
     pub(crate) edit_note: Option<Uuid>,
     edit_title: String,
     edit_body: String,
+    /// 编辑框内容对应的便签版本，用来发现后台同步带来的修改。
+    edit_updated_at: Option<chrono::DateTime<chrono::Utc>>,
     /// 标题获得焦点时的原文，Esc 用它放弃修改。
     title_origin: String,
     rename_from: Option<String>,
@@ -97,6 +99,7 @@ impl ManagerState {
             edit_note: None,
             edit_title: String::new(),
             edit_body: String::new(),
+            edit_updated_at: None,
             title_origin: String::new(),
             rename_from: None,
             rename_text: String::new(),
@@ -1355,6 +1358,7 @@ fn show_preview(
         state.edit_note = Some(note.id);
         state.edit_title.clone_from(&note.title);
         state.edit_body.clone_from(&note.body);
+        state.edit_updated_at = Some(note.updated_at);
         state.title_origin.clone_from(&note.title);
         state.preview.close();
         state.format_bar.saved = None;
@@ -1384,6 +1388,14 @@ fn show_preview(
     );
     if title.gained_focus() {
         state.title_origin.clone_from(&state.edit_title);
+    }
+    // 本地输入当帧就会提交，所以版本变了而内容不同，就是同步带来的修改，焦点在编辑框里也要换上。
+    if state.edit_updated_at != Some(note.updated_at) {
+        state.edit_updated_at = Some(note.updated_at);
+        state.edit_body.clone_from(&note.body);
+        if !title.has_focus() && !title.lost_focus() {
+            state.edit_title.clone_from(&note.title);
+        }
     }
     let title_esc = title.has_focus()
         && ui.input(|i| i.key_pressed(egui::Key::Escape))
@@ -2107,4 +2119,39 @@ pub fn show_settings_viewport(
             });
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synced_change_replaces_text_in_a_focused_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("t.db")).unwrap();
+        let ctx = egui::Context::default();
+        theme::setup(&ctx);
+        let mut state = ManagerState::new(AppSettings::default());
+        let mut actions = Vec::new();
+        let mut note = Note::new("会议");
+        note.body = "初稿".into();
+        let edit_id = egui::Id::new(("manager-text", note.id, 0usize));
+        for round in 0..4 {
+            if round == 2 {
+                assert!(ctx.memory(|mem| mem.has_focus(edit_id)));
+                note.title = "会议纪要".into();
+                note.body = "远端修改".into();
+                note.touch();
+            }
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_preview(ui, Some(&note), &store, &mut state, &mut actions);
+                });
+                ctx.memory_mut(|mem| mem.request_focus(edit_id));
+            });
+        }
+        assert_eq!(state.edit_body, "远端修改");
+        assert_eq!(state.edit_title, "会议纪要");
+        assert!(actions.is_empty(), "{actions:?}");
+    }
 }

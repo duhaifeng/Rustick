@@ -243,6 +243,7 @@ impl RustickApp {
         if let Some(mut state) = self.stickies.remove(&id) {
             if state.dirty {
                 flush_note(&self.store, &mut state);
+                self.last_local_change = Some(std::time::Instant::now());
             } else if state.geom_dirty {
                 flush_geometry(&self.store, &mut state);
             }
@@ -295,15 +296,12 @@ impl RustickApp {
         if new.is_empty() || new == old {
             return;
         }
-        for state in self.stickies.values_mut() {
-            if state.note.group_name == old {
-                state.note.group_name.clone_from(&new);
-            }
-        }
+        self.flush_all();
         // rustick-store/src/sqlite.rs SqliteStore::rename_group
         if let Err(e) = self.store.rename_group(&old, &new) {
             self.status = Some(format!("{}: {e}", tr("分组保存失败", "Saving group failed")));
         }
+        self.reload_stickies();
         self.last_local_change = Some(std::time::Instant::now());
     }
 
@@ -367,14 +365,9 @@ impl RustickApp {
             if state.note.readonly == readonly {
                 return;
             }
-            if state.dirty {
-                flush_note(&self.store, state);
-            }
             state.note.readonly = readonly;
-            state.note.touch();
-            if let Err(e) = self.store.upsert_note(&state.note) {
-                self.status = Some(format!("{}: {e}", tr("保存失败", "Save failed")));
-            }
+            // rustick-app/src/sticky.rs flush_note
+            flush_note(&self.store, state);
             self.last_local_change = Some(std::time::Instant::now());
             return;
         }
@@ -393,19 +386,13 @@ impl RustickApp {
     }
 
     fn reorder_note(&mut self, id: Uuid, before: Option<Uuid>) {
+        self.flush_all();
         // rustick-store/src/sqlite.rs SqliteStore::reorder_note
         if let Err(e) = self.store.reorder_note(id, before) {
             self.status = Some(format!("{}: {e}", tr("排序保存失败", "Saving order failed")));
             return;
         }
-        let Ok(notes) = self.store.list_notes() else {
-            return;
-        };
-        for note in notes {
-            if let Some(state) = self.stickies.get_mut(&note.id) {
-                state.note.sort_order = note.sort_order;
-            }
-        }
+        self.reload_stickies();
         self.last_local_change = Some(std::time::Instant::now());
     }
 
@@ -450,6 +437,7 @@ impl RustickApp {
         // rustick-store/src/transfer.rs SqliteStore::import_notes_zip
         match self.store.import_notes_zip(&path) {
             Ok(report) => {
+                self.last_local_change = Some(std::time::Instant::now());
                 self.status = Some(
                     tr(
                         "已导入 {n} 张，跳过 {s} 张（便签 ID 已存在）",
@@ -633,6 +621,15 @@ impl RustickApp {
                 self.manager.settings.password = password;
             }
         }
+        self.reload_stickies();
+        // 同步期间的修改和冲突副本还没上传，排到下一次自动同步。
+        if self.has_unsynced_notes() {
+            self.last_local_change = Some(std::time::Instant::now());
+        }
+    }
+
+    /// 库里的便签被批量改过后，让打开的便签窗口跟上；未保存的编辑保留。
+    fn reload_stickies(&mut self) {
         let ids: Vec<Uuid> = self.stickies.keys().copied().collect();
         for id in ids {
             let Some(note) = self.store.get_note(id).ok().flatten() else {
@@ -712,6 +709,15 @@ impl RustickApp {
                 }
             }
         }
+    }
+
+    fn has_unsynced_notes(&self) -> bool {
+        let Ok(notes) = self.store.list_notes_for_sync() else {
+            return false;
+        };
+        notes
+            .iter()
+            .any(|note| self.store.note_is_dirty(note).unwrap_or(false))
     }
 
     fn maybe_auto_sync(&mut self) {
@@ -838,6 +844,7 @@ impl eframe::App for RustickApp {
                     note.group_name.clone_from(&sticky.note.group_name);
                     note.readonly = sticky.note.readonly;
                     note.sort_order = sticky.note.sort_order;
+                    note.updated_at = sticky.note.updated_at;
                 }
             }
             // rustick-store/src/sqlite.rs SqliteStore::list_groups
@@ -859,7 +866,12 @@ impl eframe::App for RustickApp {
         let ids: Vec<Uuid> = self.stickies.keys().copied().collect();
         for id in ids {
             if let Some(state) = self.stickies.get_mut(&id) {
+                let content_dirty = state.dirty;
                 show_sticky_viewport(ctx, &self.store, state, &mut actions);
+                // 便签窗口自动保存只写本地库，这里补上 3 秒后的自动上传计时。
+                if content_dirty && !state.dirty {
+                    self.last_local_change = Some(std::time::Instant::now());
+                }
             }
         }
 

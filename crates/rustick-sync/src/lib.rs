@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 
 use chrono::Utc;
@@ -173,6 +173,8 @@ pub fn sync_once(store: &SqliteStore, config: &SyncConfig) -> Result<SyncReport,
     }
     let mut meta = store.get_sync_meta()?;
     if meta.server_url != normalize_url(&config.server_url) || meta.username != config.username {
+        // rustick-store/src/sqlite.rs SqliteStore::clear_note_sync
+        store.clear_note_sync()?;
         meta.cursor = 0;
     }
     meta.server_url = normalize_url(&config.server_url);
@@ -192,7 +194,6 @@ pub fn sync_once(store: &SqliteStore, config: &SyncConfig) -> Result<SyncReport,
     };
     let mut pulled = 0;
     let mut conflicts = 0;
-    let mut remote_attachments = HashMap::new();
     apply_pull(
         store,
         config,
@@ -200,7 +201,6 @@ pub fn sync_once(store: &SqliteStore, config: &SyncConfig) -> Result<SyncReport,
         &pull,
         &mut pulled,
         &mut conflicts,
-        &mut remote_attachments,
     )?;
 
     let mut pushed = 0;
@@ -215,12 +215,14 @@ pub fn sync_once(store: &SqliteStore, config: &SyncConfig) -> Result<SyncReport,
         }
         match put_note(config, &token, &note)? {
             PutResult::Accepted(saved) => {
-                store.upsert_note(&saved)?;
+                // 只记同步状态，不写回便签：上传期间本地可能又改过。
                 store.mark_note_synced(&saved)?;
                 pushed += 1;
             }
             PutResult::Conflict(remote) => {
-                make_conflict_copy(store, &note)?;
+                // 上传期间本地可能又改过，副本要用库里最新的内容。
+                let local = store.get_note(note.id)?.unwrap_or(note);
+                make_conflict_copy(store, &local)?;
                 store.upsert_note(&remote)?;
                 store.mark_note_synced(&remote)?;
                 conflicts += 1;
@@ -231,15 +233,18 @@ pub fn sync_once(store: &SqliteStore, config: &SyncConfig) -> Result<SyncReport,
     // Incremental pull only lists attachments changed since the cursor; decide uploads
     // against the full remote snapshot so idle syncs do not rewrite existing files.
     let snapshot = pull_changes(config, &token, 0)?;
-    for att in &snapshot.attachments {
-        remote_attachments.insert(att.id, att.clone());
-    }
+    let remote_attachments: HashMap<Uuid, &Attachment> =
+        snapshot.attachments.iter().map(|att| (att.id, att)).collect();
     let local_attachments = store.list_all_attachments()?;
     for att in &local_attachments {
         let Some(note) = store.get_note(att.note_id)? else {
             continue;
         };
-        if note.is_purged() {
+        // 服务器上的正文引用了图片才上传，否则别的设备会把它当成无用附件清理掉。
+        if note.is_purged()
+            || store.note_is_dirty(&note)?
+            || !note.body.contains(&att.id.to_string())
+        {
             continue;
         }
         let remote = remote_attachments.get(&att.id);
@@ -254,6 +259,13 @@ pub fn sync_once(store: &SqliteStore, config: &SyncConfig) -> Result<SyncReport,
         }
     }
 
+    // rustick-store/src/sqlite.rs SqliteStore::list_deleted_attachments
+    for id in store.list_deleted_attachments()? {
+        delete_attachment(config, &token, id)?;
+        store.clear_deleted_attachment(id)?;
+        pushed += 1;
+    }
+
     // Apply anything that arrived while we were pushing, then advance the cursor.
     let after_pull = pull_changes(config, &token, pull.cursor)?;
     apply_pull(
@@ -263,32 +275,10 @@ pub fn sync_once(store: &SqliteStore, config: &SyncConfig) -> Result<SyncReport,
         &after_pull,
         &mut pulled,
         &mut conflicts,
-        &mut remote_attachments,
     )?;
 
-    // Local deletions: attachments missing locally should disappear on the server too.
-    let snapshot = pull_changes(config, &token, 0)?;
-    let local_ids: HashSet<Uuid> = store
-        .list_all_attachments()?
-        .into_iter()
-        .map(|att| att.id)
-        .collect();
-    for remote in snapshot.attachments {
-        if !local_ids.contains(&remote.id) {
-            if let Some(note) = store.get_note(remote.note_id)? {
-                if note.is_purged() || store.get_attachment(remote.id)?.is_none() {
-                    delete_attachment(config, &token, remote.id)?;
-                    pushed += 1;
-                }
-            } else {
-                delete_attachment(config, &token, remote.id)?;
-                pushed += 1;
-            }
-        }
-    }
-
-    let latest = pull_changes(config, &token, 0)?;
-    meta.cursor = latest.cursor.max(after_pull.cursor).max(pull.cursor);
+    // 只能推进到已经应用过的位置，否则期间到达的修改会被永久跳过。
+    meta.cursor = after_pull.cursor;
     meta.last_sync_at = Some(Utc::now());
     meta.token = token.clone();
     store.save_sync_meta(&meta)?;
@@ -314,7 +304,6 @@ fn apply_pull(
     pull: &SyncPullResponse,
     pulled: &mut usize,
     conflicts: &mut usize,
-    remote_attachments: &mut HashMap<Uuid, Attachment>,
 ) -> Result<(), SyncError> {
     for group in &pull.groups {
         apply_remote_group(store, group)?;
@@ -333,11 +322,13 @@ fn apply_pull(
     for att_id in &pull.deleted_attachments {
         if store.get_attachment(*att_id)?.is_some() {
             let _ = store.remove_attachment(*att_id);
+            // 服务器已经删了，不用再通知一次。
+            store.clear_deleted_attachment(*att_id)?;
         }
-        remote_attachments.remove(att_id);
     }
+    let deleted = store.list_deleted_attachments()?;
     for att in &pull.attachments {
-        if store.get_note(att.note_id)?.is_none() {
+        if deleted.contains(&att.id) || store.get_note(att.note_id)?.is_none() {
             continue;
         }
         let local = store.get_attachment(att.id)?;
@@ -350,7 +341,6 @@ fn apply_pull(
             store.put_attachment(att, &bytes)?;
             *pulled += 1;
         }
-        remote_attachments.insert(att.id, att.clone());
     }
     Ok(())
 }
@@ -414,7 +404,8 @@ fn clear_note_attachments(store: &SqliteStore, note_id: Uuid) -> Result<(), Sync
     Ok(())
 }
 
-fn make_conflict_copy(store: &SqliteStore, local: &Note) -> Result<Note, SyncError> {
+/// 把本地版本另存为一张“（冲突）”便签，附件一并复制。
+pub fn make_conflict_copy(store: &SqliteStore, local: &Note) -> Result<Note, SyncError> {
     let mut copy = local.clone();
     copy.id = Uuid::new_v4();
     copy.title = if local.title.trim().is_empty() {

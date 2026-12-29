@@ -248,7 +248,8 @@ impl ServerDb {
             ],
         )
         .map_err(|e| StoreError::Database(e.to_string()))?;
-        if !note.group_name.is_empty() && !note.is_purged() {
+        // 回收站里的便签仍记着原分组，不能因此把已删除的分组重新激活。
+        if !note.group_name.is_empty() && !note.is_deleted() && !note.is_purged() {
             conn.execute(
                 "INSERT INTO groups (user_id, name, deleted, updated_at) VALUES (?1, ?2, 0, ?3)
                  ON CONFLICT(user_id, name) DO UPDATE SET deleted = 0, updated_at = excluded.updated_at",

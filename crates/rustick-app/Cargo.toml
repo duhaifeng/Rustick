@@ -26,6 +26,11 @@ fontdb = "0.24.0"
 memmap2 = "0.9.12"
 ttf-parser = "0.25"
 
+[dev-dependencies]
+rustick-server = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
 
