@@ -1,10 +1,13 @@
 mod app;
 mod format_bar;
 mod i18n;
+mod image_preview;
 #[cfg(target_os = "macos")]
 mod macos;
 mod manager;
 mod md;
+mod note_body;
+mod settings;
 mod sticky;
 mod sync;
 mod theme;

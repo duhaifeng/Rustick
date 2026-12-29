@@ -1,13 +1,19 @@
+use std::fmt;
+use std::str::FromStr;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::store::StoreError;
+
 pub const MIN_OPACITY: f32 = 0.3;
 pub const MAX_OPACITY: f32 = 1.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NoteColor {
+    #[default]
     Yellow,
     Blue,
     Pink,
@@ -38,20 +44,32 @@ impl NoteColor {
     }
 }
 
-fn color_fingerprint(color: NoteColor) -> String {
-    match color {
-        NoteColor::Yellow => "yellow".into(),
-        NoteColor::Blue => "blue".into(),
-        NoteColor::Pink => "pink".into(),
-        NoteColor::Green => "green".into(),
-        NoteColor::Gray => "gray".into(),
-        NoteColor::Custom(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+/// 数据库和同步指纹里的写法，改动会影响已有数据。
+impl fmt::Display for NoteColor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NoteColor::Yellow => f.write_str("yellow"),
+            NoteColor::Blue => f.write_str("blue"),
+            NoteColor::Pink => f.write_str("pink"),
+            NoteColor::Green => f.write_str("green"),
+            NoteColor::Gray => f.write_str("gray"),
+            NoteColor::Custom(r, g, b) => write!(f, "#{r:02x}{g:02x}{b:02x}"),
+        }
     }
 }
 
-impl Default for NoteColor {
-    fn default() -> Self {
-        NoteColor::Yellow
+impl FromStr for NoteColor {
+    type Err = StoreError;
+
+    fn from_str(s: &str) -> Result<Self, StoreError> {
+        if let Some(preset) = Self::ALL.into_iter().find(|color| color.to_string() == s) {
+            return Ok(preset);
+        }
+        s.strip_prefix('#')
+            .filter(|hex| hex.len() == 6)
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            .map(|rgb| Self::Custom((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8))
+            .ok_or_else(|| StoreError::Invalid(format!("unknown color: {s}")))
     }
 }
 
@@ -146,7 +164,7 @@ impl Note {
             "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.title,
             self.body,
-            color_fingerprint(self.color),
+            self.color,
             self.opacity,
             self.pinned,
             self.collapsed,
@@ -289,6 +307,16 @@ mod tests {
     }
 
     #[test]
+    fn color_text_roundtrip() {
+        for color in NoteColor::ALL.into_iter().chain([NoteColor::Custom(1, 171, 255)]) {
+            assert_eq!(color.to_string().parse::<NoteColor>().unwrap(), color);
+        }
+        for bad in ["", "purple", "#12345", "#1234567", "#zzzzzz", "123456"] {
+            assert!(bad.parse::<NoteColor>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn opacity_clamped() {
         let mut n = Note::new("t");
         n.set_opacity(0.1);
@@ -333,5 +361,22 @@ mod tests {
         settings.line_height = f32::NAN;
         settings.clamp_line_height();
         assert!((settings.line_height - DEFAULT_LINE_HEIGHT).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn sync_fingerprint_format_is_stable() {
+        // 指纹存在各设备的库里，格式一变，所有便签都会被当成本地改过。
+        let mut n = Note::new("标题");
+        n.body = "正文".into();
+        n.color = NoteColor::Custom(1, 171, 255);
+        n.group_name = "工作".into();
+        n.updated_at = "2026-01-02T03:04:05Z".parse().unwrap();
+        n.deleted_at = Some(n.updated_at);
+        assert_eq!(
+            n.sync_fingerprint(),
+            "标题|正文|#01abff|1|false|false|1|2026-01-02T03:04:05+00:00||工作|false|0|2026-01-02T03:04:05+00:00"
+        );
+        n.color = NoteColor::Gray;
+        assert!(n.sync_fingerprint().starts_with("标题|正文|gray|"));
     }
 }

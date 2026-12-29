@@ -87,18 +87,31 @@ pub struct MdEditorOut {
     pub selection: Option<SavedSelection>,
 }
 
-pub fn show_markdown_editor(
-    ui: &mut Ui,
-    edit_id: Id,
-    part_index: usize,
-    source: &mut String,
-    ink: Color32,
-    rows: usize,
-    min_size: Option<Vec2>,
-    hint: Option<&str>,
-    interactive: bool,
-    margin: Margin,
-) -> MdEditorOut {
+/// 一段正文输入框的位置和外观。
+#[derive(Clone, Copy)]
+pub struct MdEditor<'a> {
+    pub edit_id: Id,
+    /// 在整篇正文里是第几段，图片前后各算一段。
+    pub part_index: usize,
+    pub ink: Color32,
+    pub rows: usize,
+    pub min_size: Option<Vec2>,
+    pub hint: Option<&'a str>,
+    pub interactive: bool,
+    pub margin: Margin,
+}
+
+pub fn show_markdown_editor(ui: &mut Ui, source: &mut String, editor: MdEditor) -> MdEditorOut {
+    let MdEditor {
+        edit_id,
+        part_index,
+        ink,
+        rows,
+        min_size,
+        hint,
+        interactive,
+        margin,
+    } = editor;
     let mut changed = false;
     // 勾选框后面退格时，输入框只会删掉标记字符，列表样式还会把勾选框写回来。
     if interactive && ui.memory(|mem| mem.has_focus(edit_id)) {
@@ -257,15 +270,22 @@ fn apply_shortcuts(
     }
 }
 
+/// 样式栏和它的菜单共用的文字色、底色。
+#[derive(Clone, Copy)]
+pub struct BarColors {
+    pub ink: Color32,
+    pub card: Color32,
+}
+
 pub fn show_format_bar(
     ui: &mut Ui,
-    ctx: &egui::Context,
     state: &mut FormatBarState,
     source: &mut String,
-    ink: Color32,
-    card: Color32,
+    colors: BarColors,
     live_selection: Option<SavedSelection>,
 ) -> bool {
+    let ctx = &ui.ctx().clone();
+    let BarColors { ink, card } = colors;
     if let Some(selection) = live_selection.clone() {
         state.saved = Some(selection);
     }
@@ -369,36 +389,13 @@ pub fn show_format_bar(
                 });
         });
 
-    if state.color_open {
-        changed |= show_color_menu(
-            ui,
-            ctx,
-            state,
-            source,
-            &saved,
-            ink,
-            card,
-            area.response.rect,
-            false,
-        );
-    }
-    if state.bg_open {
-        changed |= show_color_menu(
-            ui,
-            ctx,
-            state,
-            source,
-            &saved,
-            ink,
-            card,
-            area.response.rect,
-            true,
-        );
+    if state.color_open || state.bg_open {
+        changed |= show_color_menu(ui, state, source, card, area.response.rect);
     }
     if state.heading_open {
         // 横向对齐标题按钮，纵向贴着样式栏底边。
         let anchor = Rect::from_x_y_ranges(heading_x, area.response.rect.y_range());
-        changed |= show_heading_menu(ui, ctx, state, source, &saved, ink, card, anchor);
+        changed |= show_heading_menu(ui, state, source, colors, anchor);
     }
 
     if changed {
@@ -513,17 +510,18 @@ fn heading_button(ui: &mut Ui, label: &str, ink: Color32, active: bool) -> egui:
     resp.on_hover_text(tr("标题", "Heading"))
 }
 
+/// 字体颜色和背景色共用一个菜单，按 `bg_open` 区分。
 fn show_color_menu(
     ui: &mut Ui,
-    ctx: &egui::Context,
     state: &mut FormatBarState,
     source: &mut String,
-    saved: &SavedSelection,
-    ink: Color32,
     card: Color32,
     bar: Rect,
-    background: bool,
 ) -> bool {
+    let Some(saved) = state.saved.clone() else {
+        return false;
+    };
+    let background = state.bg_open;
     let mut changed = false;
     let area_id = if background {
         "format-background"
@@ -540,7 +538,7 @@ fn show_color_menu(
         .pivot(Align2::CENTER_TOP)
         .fixed_pos(bar.center_bottom() + Vec2::new(0.0, 4.0))
         .constrain(true)
-        .show(ctx, |ui| {
+        .show(ui.ctx(), |ui| {
             Frame::new()
                 .fill(card)
                 .corner_radius(CornerRadius::same(12))
@@ -651,7 +649,6 @@ fn show_color_menu(
                         };
                         changed = true;
                     }
-                    let _ = ink;
                 });
         });
     if state.menu_just_opened {
@@ -669,21 +666,22 @@ fn show_color_menu(
 
 fn show_heading_menu(
     ui: &mut Ui,
-    ctx: &egui::Context,
     state: &mut FormatBarState,
     source: &mut String,
-    saved: &SavedSelection,
-    ink: Color32,
-    card: Color32,
+    colors: BarColors,
     bar: Rect,
 ) -> bool {
+    let Some(saved) = state.saved.clone() else {
+        return false;
+    };
+    let BarColors { ink, card } = colors;
     let mut changed = false;
     let area = egui::Area::new(Id::new(("format-heading", saved.edit_id)))
         .order(egui::Order::Foreground)
         .pivot(Align2::CENTER_TOP)
         .fixed_pos(bar.center_bottom() + Vec2::new(0.0, 4.0))
         .constrain(true)
-        .show(ctx, |ui| {
+        .show(ui.ctx(), |ui| {
             Frame::new()
                 .fill(card)
                 .corner_radius(CornerRadius::same(12))
@@ -904,15 +902,17 @@ mod tests {
                         egui::CentralPanel::default().show(ctx, |ui| {
                             super::show_markdown_editor(
                                 ui,
-                                edit_id,
-                                0,
                                 &mut source,
-                                egui::Color32::BLACK,
-                                4,
-                                Some(egui::vec2(360.0, 120.0)),
-                                None,
-                                true,
-                                egui::Margin::same(8),
+                                super::MdEditor {
+                                    edit_id,
+                                    part_index: 0,
+                                    ink: egui::Color32::BLACK,
+                                    rows: 4,
+                                    min_size: Some(egui::vec2(360.0, 120.0)),
+                                    hint: None,
+                                    interactive: true,
+                                    margin: egui::Margin::same(8),
+                                },
                             );
                             icon = ui.ctx().output(|o| o.cursor_icon);
                         });
@@ -974,11 +974,12 @@ mod tests {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     super::show_format_bar(
                         ui,
-                        ctx,
                         &mut state,
                         &mut source,
-                        egui::Color32::BLACK,
-                        egui::Color32::WHITE,
+                        super::BarColors {
+                            ink: egui::Color32::BLACK,
+                            card: egui::Color32::WHITE,
+                        },
                         None,
                     );
                 });
@@ -1057,15 +1058,17 @@ mod tests {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     out = Some(super::show_markdown_editor(
                         ui,
-                        edit_id,
-                        0,
                         source,
-                        egui::Color32::BLACK,
-                        4,
-                        Some(egui::vec2(360.0, 120.0)),
-                        None,
-                        true,
-                        egui::Margin::same(8),
+                        super::MdEditor {
+                            edit_id,
+                            part_index: 0,
+                            ink: egui::Color32::BLACK,
+                            rows: 4,
+                            min_size: Some(egui::vec2(360.0, 120.0)),
+                            hint: None,
+                            interactive: true,
+                            margin: egui::Margin::same(8),
+                        },
                     ));
                 });
             },

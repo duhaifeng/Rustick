@@ -7,7 +7,9 @@ use rustick_store::SqliteStore;
 use uuid::Uuid;
 
 use crate::i18n::tr;
-use crate::manager::{show_manager, show_settings_viewport, ManagerState};
+use crate::image_preview::show_image_preview;
+use crate::manager::{show_manager, ManagerState};
+use crate::settings::show_settings_viewport;
 use crate::sticky::{flush_geometry, flush_note, show_sticky_viewport, StickyUiState};
 use crate::tray::{TrayCommand, TrayHandle};
 
@@ -862,12 +864,9 @@ impl eframe::App for RustickApp {
                     note.updated_at = sticky.note.updated_at;
                 }
             }
-            // rustick-store/src/sqlite.rs SqliteStore::list_groups
-            let groups = self.store.list_groups().unwrap_or_default();
             show_manager(
                 ui,
                 &notes,
-                &groups,
                 &self.store,
                 &mut self.manager,
                 &mut actions,
@@ -893,24 +892,24 @@ impl eframe::App for RustickApp {
         let preview_note = self
             .stickies
             .iter()
-            .find(|(_, state)| state.preview.image.is_some())
+            .find(|(_, state)| state.body_ui.preview.image.is_some())
             .map(|(id, _)| *id);
         if let Some(note_id) = preview_note {
             if let Some(state) = self.stickies.get_mut(&note_id) {
-                crate::sticky::show_image_preview(
+                show_image_preview(
                     ctx,
                     &self.store,
                     note_id,
-                    &mut state.preview,
+                    &mut state.body_ui.preview,
                 );
             }
         } else if let Some(note_id) = self.manager.edit_note {
-            if self.manager.preview.image.is_some() {
-                crate::sticky::show_image_preview(
+            if self.manager.body_ui.preview.image.is_some() {
+                show_image_preview(
                     ctx,
                     &self.store,
                     note_id,
-                    &mut self.manager.preview,
+                    &mut self.manager.body_ui.preview,
                 );
             }
         }

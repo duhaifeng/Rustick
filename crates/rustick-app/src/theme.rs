@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use egui::{
-    Color32, CornerRadius, FontData, FontFamily, FontId, FontTweak, Galley, Stroke, SystemTheme,
+    Color32, CornerRadius, FontData, FontFamily, FontId, Galley, Stroke, SystemTheme,
     TextStyle, Theme, Ui,
 };
 use rustick_core::{AppSettings, DEFAULT_LINE_HEIGHT};
@@ -94,13 +94,15 @@ pub fn bold(size: f32) -> FontId {
 
 pub(crate) const TODO_OPEN: &str = "\u{E45E}";
 pub(crate) const TODO_DONE: &str = "\u{E186}";
+/// 勾选框相对正文字号的大小。
+const TODO_SCALE: f32 = 1.1;
 
 /// 工具栏图标字体（Phosphor Regular，MIT 许可见 packaging/phosphor-LICENSE）。
 pub fn icon(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("icons".into()))
 }
 
-/// 待办勾选框。同一套图标略向下移，和正文中线对齐。
+/// 待办勾选框。同一套图标，上下位置按正文字体调整，见 install_fonts。
 pub fn todo_icon(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("todo-icons".into()))
 }
@@ -175,7 +177,7 @@ pub fn layout_visible(
             // 勾选框换成图标字体，两种状态同宽同高。字符数不变，光标位置不受影响。
             if is_box(i) {
                 run = if view.chars[i].ch == '☑' { TODO_DONE } else { TODO_OPEN }.to_string();
-                format.font_id = todo_icon(size * 1.1);
+                format.font_id = todo_icon(size * TODO_SCALE);
             }
             format.italics = style.italic;
             format.line_height = Some(note_line_height(size));
@@ -358,7 +360,7 @@ fn install_fonts(ctx: &egui::Context, font_family: &str) {
     // 默认西文和数字用系统 SF；它按行高缩放后偏小，放大到与中文字面匹配。
     #[cfg(target_os = "macos")]
     if let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFNS.ttf") {
-        let data = FontData::from_owned(bytes).tweak(FontTweak {
+        let data = FontData::from_owned(bytes).tweak(egui::FontTweak {
             scale: 1.12,
             ..Default::default()
         });
@@ -403,19 +405,34 @@ fn install_fonts(ctx: &egui::Context, font_family: &str) {
     fonts
         .families
         .insert(FontFamily::Name("icons".into()), vec!["icons".into()]);
-    fonts.font_data.insert(
-        "todo-icons".into(),
-        FontData::from_static(include_bytes!("../../../packaging/phosphor.ttf"))
-            .tweak(FontTweak {
-                y_offset: 1.5,
-                ..Default::default()
-            })
-            .into(),
-    );
+    let mut todo_font = FontData::from_static(include_bytes!("../../../packaging/phosphor.ttf"));
+    fonts
+        .font_data
+        .insert("todo-icons".into(), todo_font.clone().into());
     fonts.families.insert(
         FontFamily::Name("todo-icons".into()),
         vec!["todo-icons".into()],
     );
+    // 各家中文字体的字面高低不同，按实际字体排一次，量出勾选框要移动多少才和汉字中线对齐。
+    let size = 100.0;
+    let mut job = egui::text::LayoutJob::default();
+    for (text, font_id) in [
+        (TODO_OPEN, todo_icon(size * TODO_SCALE)),
+        ("国", FontId::proportional(size)),
+    ] {
+        let mut format = egui::TextFormat::simple(font_id, Color32::BLACK);
+        format.line_height = Some(size * DEFAULT_LINE_HEIGHT);
+        job.append(text, 0.0, format);
+    }
+    let galley = egui::epaint::Fonts::new(1.0, 2048, fonts.clone()).layout_job(job);
+    let middle = |index: usize| {
+        let glyph = &galley.rows[0].glyphs[index];
+        glyph.pos.y + glyph.uv_rect.offset.y + glyph.uv_rect.size.y / 2.0
+    };
+    todo_font.tweak.y_offset_factor = (middle(1) - middle(0)) / (size * TODO_SCALE);
+    fonts
+        .font_data
+        .insert("todo-icons".into(), todo_font.into());
     ctx.set_fonts(fonts);
 }
 

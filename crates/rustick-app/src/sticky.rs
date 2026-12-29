@@ -1,4 +1,3 @@
-use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -14,7 +13,9 @@ use rustick_store::SqliteStore;
 use uuid::Uuid;
 
 use crate::app::AppAction;
+use crate::format_bar::BarColors;
 use crate::i18n::tr;
+use crate::note_body::{insert_image_markdown, show_note_body, NoteBodyState, NoteBodyView};
 
 pub struct StickyUiState {
     pub note: Note,
@@ -22,15 +23,11 @@ pub struct StickyUiState {
     pub geom_dirty: bool,
     pub last_edit: Option<Instant>,
     pub error: Option<String>,
-    pub textures: HashMap<Uuid, egui::TextureHandle>,
     /// 选图在后台线程进行，避免文件对话框堵住界面线程。
     image_pick_rx: Option<mpsc::Receiver<Option<PathBuf>>>,
-    image_loads: HashMap<Uuid, mpsc::Receiver<Option<egui::ColorImage>>>,
-    image_failed: HashSet<Uuid>,
     /// 正文里的光标位置，按字符计。点菜单时输入框会失焦，插入图片仍用这个位置。
     body_cursor: usize,
-    /// 双击后要按原始大小查看的附件。
-    pub preview: ImagePreview,
+    pub body_ui: NoteBodyState,
     pub cached_win: WindowState,
     /// First frame applies saved size and position; later frames follow the real window.
     placed: bool,
@@ -45,7 +42,6 @@ pub struct StickyUiState {
     title_before: String,
     /// 标题输入框真正拿到过焦点后，失焦才算退出，避免刚双击就被关掉。
     title_focus_seen: bool,
-    format_bar: crate::format_bar::FormatBarState,
 }
 
 impl StickyUiState {
@@ -58,12 +54,9 @@ impl StickyUiState {
             dirty: false,
             last_edit: None,
             error: None,
-            textures: HashMap::new(),
             image_pick_rx: None,
-            image_loads: HashMap::new(),
-            image_failed: HashSet::new(),
             body_cursor,
-            preview: ImagePreview::new(),
+            body_ui: NoteBodyState::new(),
             cached_win: WindowState::default_for(id),
             placed: false,
             opacity_open: false,
@@ -77,7 +70,6 @@ impl StickyUiState {
             title_before: String::new(),
             title_focus_seen: false,
             geom_dirty: false,
-            format_bar: crate::format_bar::FormatBarState::new(),
         }
     }
 }
@@ -235,8 +227,8 @@ pub fn show_sticky_viewport(
     ctx.show_viewport_immediate(viewport_id, builder, |ctx, _class| {
         fix_ime_commit(ctx);
         poll_picked_image(ctx, store, state);
-        if state.preview.image.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            state.preview.close();
+        if state.body_ui.preview.image.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            state.body_ui.preview.close();
         }
         if ctx.input(|i| i.viewport().close_requested()) {
             close_requested = true;
@@ -332,14 +324,14 @@ pub fn show_sticky_viewport(
                         }
                     }
                     opacity_anchor = Some(opacity_resp.rect);
-                    if !state.note.readonly && !state.note.collapsed {
-                        if tool_button(ui, ToolIcon::Image, ink, tr("插入图片", "Insert Image"))
+                    if !state.note.readonly
+                        && !state.note.collapsed
+                        && tool_button(ui, ToolIcon::Image, ink, tr("插入图片", "Insert Image"))
                             .clicked()
-                        {
-                            state.opacity_open = false;
-                            state.color_open = false;
-                            start_image_pick(ctx, state);
-                        }
+                    {
+                        state.opacity_open = false;
+                        state.color_open = false;
+                        start_image_pick(ctx, state);
                     }
 
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -401,7 +393,24 @@ pub fn show_sticky_viewport(
                     }
                 }
 
-                show_note_body(ui, ctx, store, state, ink);
+                let view = NoteBodyView {
+                    note_id: id,
+                    scope: "sticky",
+                    colors: BarColors { ink, card: menu_card(state.note.color) },
+                    danger: Color32::from_rgb(160, 30, 30),
+                    margin: Margin::symmetric(16, 8),
+                    hint: None,
+                    locked: state.note.readonly,
+                    history_shortcuts: !state.title_editing,
+                };
+                // rustick-app/src/note_body.rs show_note_body
+                let body = show_note_body(ui, store, &mut state.body_ui, &view, &mut state.note.body);
+                if let Some(cursor) = body.cursor {
+                    state.body_cursor = cursor;
+                }
+                if body.changed {
+                    mark_dirty(state);
+                }
             }
 
             show_resize_handles(ui, ctx, id, state.note.collapsed, ink);
@@ -935,7 +944,7 @@ fn show_opacity_popup(
     }
 }
 
-fn menu_card(color: NoteColor) -> Color32 {
+pub(crate) fn menu_card(color: NoteColor) -> Color32 {
     let (r, g, b) = paper_rgb(color);
     Color32::from_rgb(
         ((r as u16 + 255) / 2) as u8,
@@ -1210,198 +1219,6 @@ fn attach_image(
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum BodyPart {
-    Text(String),
-    Image { id: Uuid, markdown: String },
-}
-
-/// 原图弹窗的加载与关闭状态。管理器预览和便签共用。
-pub struct ImagePreview {
-    pub image: Option<Uuid>,
-    pub(crate) load: Option<mpsc::Receiver<Option<egui::ColorImage>>>,
-    pub(crate) texture: Option<egui::TextureHandle>,
-    pub(crate) failed: bool,
-    pub(crate) focused: bool,
-    zoom: f32,
-    pan: Vec2,
-    /// 打开预览的那一次点击还没松开时，不能当成“点空白关闭”。
-    ignore_click_close: bool,
-}
-
-impl ImagePreview {
-    pub fn new() -> Self {
-        Self {
-            image: None,
-            load: None,
-            texture: None,
-            failed: false,
-            focused: false,
-            zoom: 1.0,
-            pan: Vec2::ZERO,
-            ignore_click_close: false,
-        }
-    }
-
-    pub fn open(&mut self, id: Uuid) {
-        self.image = Some(id);
-        self.load = None;
-        self.texture = None;
-        self.failed = false;
-        self.focused = false;
-        self.zoom = 1.0;
-        self.pan = Vec2::ZERO;
-        self.ignore_click_close = true;
-    }
-
-    pub fn close(&mut self) {
-        self.image = None;
-        self.load = None;
-        self.texture = None;
-        self.failed = false;
-        self.focused = false;
-        self.zoom = 1.0;
-        self.pan = Vec2::ZERO;
-        self.ignore_click_close = false;
-    }
-}
-
-fn clamp_preview_zoom(zoom: f32) -> f32 {
-    zoom.clamp(0.2, 8.0)
-}
-
-/// 缩略图在便签和管理器里用同一套上限，避免弹出前后大小不一致。
-pub(crate) fn thumbnail_max_size(available_width: f32) -> Vec2 {
-    Vec2::new(available_width.max(40.0).min(420.0), 220.0)
-}
-
-fn preview_zoom_from_slider(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    clamp_preview_zoom(0.2 * (8.0_f32 / 0.2).powf(1.0 - t))
-}
-
-fn preview_slider_from_zoom(zoom: f32) -> f32 {
-    let zoom = clamp_preview_zoom(zoom);
-    1.0 - (zoom / 0.2).ln() / (8.0_f32 / 0.2).ln()
-}
-
-fn next_attachment_markdown(body: &str, from: usize) -> Option<(usize, usize, Uuid)> {
-    let mut search = from;
-    while let Some(rel) = body[search..].find("![") {
-        let start = search + rel;
-        let after = &body[start + 2..];
-        let Some(mid) = after.find("](attachment://") else {
-            search = start + 2;
-            continue;
-        };
-        let id_start = start + 2 + mid + "](attachment://".len();
-        let Some(end_rel) = body[id_start..].find(')') else {
-            return None;
-        };
-        let id_text = &body[id_start..id_start + end_rel];
-        if let Ok(id) = Uuid::parse_str(id_text) {
-            return Some((start, id_start + end_rel + 1, id));
-        }
-        search = start + 2;
-    }
-    None
-}
-
-pub(crate) fn parse_body_parts(body: &str) -> Vec<BodyPart> {
-    let mut parts = Vec::new();
-    let mut cursor = 0;
-    while let Some((start, end, id)) = next_attachment_markdown(body, cursor) {
-        parts.push(BodyPart::Text(body[cursor..start].to_string()));
-        parts.push(BodyPart::Image {
-            id,
-            markdown: body[start..end].to_string(),
-        });
-        cursor = end;
-    }
-    parts.push(BodyPart::Text(body[cursor..].to_string()));
-    parts
-}
-
-pub(crate) fn parts_to_body(parts: &[BodyPart]) -> String {
-    let mut body = String::new();
-    for part in parts {
-        match part {
-            BodyPart::Text(text) => body.push_str(text),
-            BodyPart::Image { markdown, .. } => body.push_str(markdown),
-        }
-    }
-    body
-}
-
-fn insert_image_markdown(body: &mut String, cursor: usize, id: Uuid, filename: &str) {
-    let markdown = Note::attachment_markdown(id, filename);
-    let cursor = cursor.min(body.chars().count());
-    let byte = body
-        .char_indices()
-        .nth(cursor)
-        .map(|(index, _)| index)
-        .unwrap_or(body.len());
-    let mut insert = String::new();
-    if byte > 0 && !body[..byte].ends_with('\n') {
-        insert.push('\n');
-    }
-    insert.push_str(&markdown);
-    if byte == body.len() || !body[byte..].starts_with('\n') {
-        insert.push('\n');
-    }
-    body.insert_str(byte, &insert);
-}
-
-pub(crate) fn remove_image_markdown(body: &mut String, id: Uuid) {
-    let mut from = 0;
-    while let Some((start, end, found)) = next_attachment_markdown(body, from) {
-        if found == id {
-            body.replace_range(start..end, "");
-            return;
-        }
-        from = end;
-    }
-}
-
-/// 正文和撤销记录都不再引用的附件才删掉，这样 Cmd+Z 还能把图片找回来。
-pub(crate) fn remove_forgotten_attachments(
-    store: &SqliteStore,
-    note_id: Uuid,
-    body: &str,
-    history_bodies: &[String],
-) {
-    let mut keep = HashSet::new();
-    let mut sources = Vec::with_capacity(history_bodies.len() + 1);
-    sources.push(body);
-    sources.extend(history_bodies.iter().map(String::as_str));
-    for source in sources {
-        let mut from = 0;
-        while let Some((_, end, id)) = next_attachment_markdown(source, from) {
-            keep.insert(id);
-            from = end;
-        }
-    }
-    let mut forgotten = store.list_attachments(note_id).unwrap_or_default();
-    forgotten.retain(|att| !keep.contains(&att.id));
-    if forgotten.is_empty() {
-        return;
-    }
-    // 后台同步先写库，界面上的正文可能还是旧的，库里仍引用的图片不能删。
-    let Ok(Some(saved)) = store.get_note(note_id) else {
-        return;
-    };
-    for att in forgotten {
-        if !saved.body.contains(&att.id.to_string()) {
-            // rustick-core/src/store.rs NoteStore::remove_attachment
-            let _ = store.remove_attachment(att.id);
-        }
-    }
-}
-
-pub(crate) fn note_body_history_key(note_id: Uuid, scope: &'static str) -> Id {
-    Id::new(("note-body-history", scope, note_id))
-}
-
 fn start_image_pick(ctx: &egui::Context, state: &mut StickyUiState) {
     if state.image_pick_rx.is_some() {
         return;
@@ -1447,528 +1264,11 @@ fn poll_picked_image(ctx: &egui::Context, store: &SqliteStore, state: &mut Stick
     }
 }
 
-pub(crate) fn decode_preview(bytes: &[u8], max_edge: u32) -> Option<egui::ColorImage> {
-    if max_edge == 0 || bytes.is_empty() {
-        return None;
-    }
-    let img = image::load_from_memory(bytes).ok()?;
-    let img = if img.width().max(img.height()) > max_edge {
-        img.thumbnail(max_edge, max_edge)
-    } else {
-        img
-    };
-    let rgba = img.to_rgba8();
-    let size = [rgba.width() as usize, rgba.height() as usize];
-    if size[0] == 0 || size[1] == 0 {
-        return None;
-    }
-    Some(egui::ColorImage::from_rgba_unmultiplied(
-        size,
-        rgba.as_raw(),
-    ))
-}
-
-fn show_note_body(
-    ui: &mut Ui,
-    ctx: &egui::Context,
-    store: &SqliteStore,
-    state: &mut StickyUiState,
-    ink: Color32,
-) {
-    let mut ready = Vec::new();
-    for (id, rx) in &state.image_loads {
-        match rx.try_recv() {
-            Ok(image) => ready.push((*id, image)),
-            Err(mpsc::TryRecvError::Disconnected) => ready.push((*id, None)),
-            Err(mpsc::TryRecvError::Empty) => {}
-        }
-    }
-    for (id, image) in ready {
-        state.image_loads.remove(&id);
-        match image {
-            Some(image) => {
-                let handle = ctx.load_texture(format!("att-{id}"), image, Default::default());
-                state.textures.insert(id, handle);
-                state.image_failed.remove(&id);
-            }
-            None => {
-                state.image_failed.insert(id);
-            }
-        }
-    }
-    if !state.image_loads.is_empty() {
-        ctx.request_repaint_after(Duration::from_millis(50));
-    }
-
-    let history_key = note_body_history_key(state.note.id, "sticky");
-    // rustick-app/src/format_bar.rs observe_note_body
-    crate::format_bar::observe_note_body(ctx, history_key, &state.note.body);
-    if !state.note.readonly && !state.title_editing {
-        // rustick-app/src/format_bar.rs apply_note_body_history_shortcuts
-        if crate::format_bar::apply_note_body_history_shortcuts(ui, history_key, &mut state.note.body)
-        {
-            mark_dirty(state);
-        }
-    }
-
-    let attachments = store.list_attachments(state.note.id).unwrap_or_default();
-    let mut parts = parse_body_parts(&state.note.body);
-    let mut body_changed = false;
-    let mut delete_id = None;
-    let only_text = parts.len() == 1;
-    let body_h = ui.available_height().max(72.0);
-    let mut live_selection = None;
-
-    egui::ScrollArea::vertical()
-        .id_salt(("sticky-body", state.note.id))
-        .auto_shrink([false, false])
-        .max_height(body_h)
-        .show(ui, |ui| {
-            for index in 0..parts.len() {
-                match &parts[index] {
-                    BodyPart::Text(_) => {
-                        let mut text = match &parts[index] {
-                            BodyPart::Text(text) => text.clone(),
-                            BodyPart::Image { .. } => String::new(),
-                        };
-                        let edit_id = Id::new(("sticky-text", state.note.id, index));
-                        let visible_lines = crate::md::visible_text(&text).lines().count().max(1);
-                        let rows = if only_text { 8 } else { visible_lines };
-                        let min_size = if only_text {
-                            Some(Vec2::new(ui.available_width(), body_h))
-                        } else {
-                            None
-                        };
-                        // rustick-app/src/format_bar.rs show_markdown_editor
-                        let out = crate::format_bar::show_markdown_editor(
-                            ui,
-                            edit_id,
-                            index,
-                            &mut text,
-                            ink,
-                            rows,
-                            min_size,
-                            None,
-                            !state.note.readonly,
-                            Margin::symmetric(16, 8),
-                        );
-                        if out.changed {
-                            parts[index] = BodyPart::Text(text.clone());
-                            body_changed = true;
-                        }
-                        if let Some(selection) = out.selection {
-                            live_selection = Some(selection);
-                        }
-                        if out.focused {
-                            let local = crate::md::visible_to_source_char(&text, out.visible_cursor);
-                            let mut cursor = 0;
-                            for part in parts.iter().take(index) {
-                                cursor += match part {
-                                    BodyPart::Text(part_text) => part_text.chars().count(),
-                                    BodyPart::Image { markdown, .. } => markdown.chars().count(),
-                                };
-                            }
-                            state.body_cursor = cursor + local;
-                            if !state.note.readonly
-                                && index > 0
-                                && out.visible_cursor == 0
-                                && ui.input(|input| input.key_pressed(egui::Key::Backspace))
-                            {
-                                if let BodyPart::Image { id, .. } = parts[index - 1] {
-                                    delete_id = Some(id);
-                                }
-                            }
-                        }
-                    }
-                    BodyPart::Image { id, .. } => {
-                        let id = *id;
-                        if !state.textures.contains_key(&id)
-                            && !state.image_loads.contains_key(&id)
-                            && !state.image_failed.contains(&id)
-                        {
-                            if let Some(att) = attachments.iter().find(|att| att.id == id) {
-                                let path = store.attachment_absolute_path(att);
-                                let (tx, rx) = mpsc::channel();
-                                state.image_loads.insert(id, rx);
-                                std::thread::spawn(move || {
-                                    let decoded = std::fs::read(&path)
-                                        .ok()
-                                        .and_then(|bytes| decode_preview(&bytes, 960));
-                                    let _ = tx.send(decoded);
-                                });
-                                ctx.request_repaint_after(Duration::from_millis(50));
-                            } else {
-                                state.image_failed.insert(id);
-                            }
-                        }
-
-                        ui.horizontal(|ui| {
-                            ui.add_space(16.0);
-                            if let Some(tex) = state.textures.get(&id).cloned() {
-                                let image = ui
-                                    .add(
-                                        egui::Image::new(egui::load::SizedTexture::from_handle(
-                                            &tex,
-                                        ))
-                                        .max_width(thumbnail_max_size(ui.available_width() - 16.0).x)
-                                        .max_height(thumbnail_max_size(ui.available_width() - 16.0).y)
-                                        .corner_radius(CornerRadius::same(8))
-                                        .sense(Sense::click()),
-                                    )
-                                    .on_hover_text(tr("单击查看原图", "Click to view full size"));
-                                if image.clicked() {
-                                    state.preview.open(id);
-                                }
-                            } else if state.image_failed.contains(&id) {
-                                ui.label(
-                                    RichText::new(tr("无法显示这张图片", "Can't display this image"))
-                                        .color(Color32::from_rgb(160, 30, 30))
-                                        .size(13.0),
-                                );
-                            } else {
-                                ui.label(RichText::new(tr("正在载入图片", "Loading image")).color(ink).size(13.0));
-                            }
-                        });
-                    }
-                }
-            }
-        });
-
-    if state.note.readonly {
-        body_changed = false;
-        delete_id = None;
-    }
-    if body_changed {
-        state.note.body = parts_to_body(&parts);
-        mark_dirty(state);
-    }
-    if ime_composing(ctx) {
-        state.format_bar.saved = None;
-    } else if !state.note.readonly {
-        if let Some(saved) = live_selection
-            .clone()
-            .or_else(|| state.format_bar.saved.clone())
-        {
-            if let Some(BodyPart::Text(text)) = parts.get_mut(saved.part_index) {
-                let card = menu_card(state.note.color);
-                // rustick-app/src/format_bar.rs show_format_bar
-                if crate::format_bar::show_format_bar(
-                    ui,
-                    ctx,
-                    &mut state.format_bar,
-                    text,
-                    ink,
-                    card,
-                    live_selection,
-                ) {
-                    state.note.body = parts_to_body(&parts);
-                    mark_dirty(state);
-                }
-            }
-        } else {
-            state.format_bar.saved = None;
-        }
-    }
-    if let Some(id) = delete_id {
-        state.image_loads.remove(&id);
-        state.image_failed.remove(&id);
-        if state.preview.image == Some(id) {
-            state.preview.close();
-        }
-        remove_image_markdown(&mut state.note.body, id);
-        mark_dirty(state);
-    }
-    if !state.note.readonly {
-        // rustick-app/src/format_bar.rs observe_note_body
-        crate::format_bar::observe_note_body(ctx, history_key, &state.note.body);
-        // rustick-app/src/format_bar.rs note_body_history_texts
-        let history_bodies = crate::format_bar::note_body_history_texts(ctx, history_key);
-        remove_forgotten_attachments(store, state.note.id, &state.note.body, &history_bodies);
-    }
-}
-
-pub fn show_image_preview(
-    ctx: &egui::Context,
-    store: &SqliteStore,
-    note_id: Uuid,
-    preview: &mut ImagePreview,
-) {
-    let Some(att_id) = preview.image else {
-        return;
-    };
-    if preview.texture.is_none() && preview.load.is_none() && !preview.failed {
-        let path = store
-            .list_attachments(note_id)
-            .unwrap_or_default()
-            .into_iter()
-            .find(|att| att.id == att_id)
-            .map(|att| store.attachment_absolute_path(&att));
-        if let Some(path) = path {
-            let (tx, rx) = mpsc::channel();
-            preview.load = Some(rx);
-            std::thread::spawn(move || {
-                let decoded = std::fs::read(&path)
-                    .ok()
-                    .and_then(|bytes| decode_preview(&bytes, u32::MAX));
-                let _ = tx.send(decoded);
-            });
-        } else {
-            preview.failed = true;
-        }
-    }
-    if let Some(rx) = preview.load.as_ref() {
-        match rx.try_recv() {
-            Ok(Some(image)) => {
-                preview.texture = Some(ctx.load_texture(
-                    format!("att-original-{att_id}"),
-                    image,
-                    Default::default(),
-                ));
-                preview.load = None;
-            }
-            Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
-                preview.failed = true;
-                preview.load = None;
-            }
-            Err(mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint_after(Duration::from_millis(50));
-            }
-        }
-    }
-
-    let monitor = ctx
-        .input(|i| i.viewport().monitor_size)
-        .unwrap_or(Vec2::new(1280.0, 800.0));
-    let mut close = false;
-    let raise = !preview.focused;
-    ctx.show_viewport_immediate(
-        ViewportId::from_hash_of("rustick-image-preview"),
-        ViewportBuilder::default()
-            .with_title(tr("图片预览", "Image Preview"))
-            .with_decorations(false)
-            .with_transparent(true)
-            .with_always_on_top()
-            .with_taskbar(false)
-            .with_fullscreen(true)
-            .with_inner_size([monitor.x, monitor.y]),
-        |ctx, _| {
-            if raise {
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
-            }
-            if ctx.input(|i| i.viewport().focused) == Some(true) {
-                preview.focused = true;
-            }
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested()) {
-                close = true;
-            }
-            let frame = Frame::new().fill(Color32::from_black_alpha(80));
-            egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-                let mut image_rect = None;
-                if let Some(tex) = preview.texture.clone() {
-                    let pixels = tex.size_vec2();
-                    let native = pixels / ctx.pixels_per_point().max(0.1);
-                    let zoom_delta = ui.input(|i| i.zoom_delta());
-                    let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-                    let mut factor = zoom_delta;
-                    if (factor - 1.0).abs() < f32::EPSILON && scroll != 0.0 {
-                        factor = (scroll * 0.0018).exp();
-                    }
-                    if (factor - 1.0).abs() > f32::EPSILON {
-                        preview.zoom = clamp_preview_zoom(preview.zoom * factor);
-                    }
-                    let draw = native * preview.zoom;
-                    let view = ui.max_rect();
-                    let limit = (draw + view.size()) * 0.5;
-                    preview.pan.x = preview.pan.x.clamp(-limit.x, limit.x);
-                    preview.pan.y = preview.pan.y.clamp(-limit.y, limit.y);
-                    let image_pos = view.center() - draw * 0.5 + preview.pan;
-                    let rect = Rect::from_min_size(image_pos, draw);
-                    let resp = ui.put(
-                        rect,
-                        egui::Image::new(egui::load::SizedTexture::from_handle(&tex))
-                            .fit_to_exact_size(draw)
-                            .corner_radius(CornerRadius::same(8))
-                            .sense(Sense::click_and_drag()),
-                    );
-                    if resp.dragged() {
-                        preview.pan += resp.drag_delta();
-                    }
-                    image_rect = Some(resp.rect);
-                } else if preview.failed {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(
-                            RichText::new(tr("无法显示原图", "Can't display the image"))
-                                .color(Color32::WHITE)
-                                .size(16.0),
-                        );
-                    });
-                } else {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(
-                            RichText::new(tr("正在载入原图", "Loading image"))
-                                .color(Color32::WHITE)
-                                .size(16.0),
-                        );
-                    });
-                }
-
-                let close_size = 56.0;
-                let close_margin = 24.0;
-                let close_btn = Rect::from_min_size(
-                    Pos2::new(
-                        ui.max_rect().right() - close_margin - close_size,
-                        ui.max_rect().top() + close_margin,
-                    ),
-                    Vec2::splat(close_size),
-                );
-                let close_resp = ui.interact(
-                    close_btn,
-                    Id::new("rustick-preview-close"),
-                    Sense::click(),
-                );
-                let close_fill = if close_resp.hovered() {
-                    Color32::from_white_alpha(235)
-                } else {
-                    Color32::from_white_alpha(205)
-                };
-                ui.painter()
-                    .circle_filled(close_btn.center(), close_size * 0.5, close_fill);
-                let arm = 12.0;
-                let stroke = Stroke::new(3.0_f32, Color32::from_rgb(28, 28, 28));
-                let c = close_btn.center();
-                ui.painter().line_segment(
-                    [c + Vec2::new(-arm, -arm), c + Vec2::new(arm, arm)],
-                    stroke,
-                );
-                ui.painter().line_segment(
-                    [c + Vec2::new(arm, -arm), c + Vec2::new(-arm, arm)],
-                    stroke,
-                );
-                if close_resp.clicked() {
-                    close = true;
-                }
-
-                let slider_h = 200.0;
-                let slider_w = 18.0;
-                let slider = Rect::from_min_size(
-                    Pos2::new(
-                        ui.max_rect().right() - 28.0 - slider_w,
-                        ui.max_rect().center().y - slider_h * 0.5,
-                    ),
-                    Vec2::new(slider_w, slider_h),
-                );
-                let slider_resp = ui.interact(
-                    slider.expand(8.0),
-                    Id::new("rustick-preview-zoom"),
-                    Sense::click_and_drag(),
-                );
-                if slider_resp.dragged() || slider_resp.clicked() {
-                    if let Some(pos) = slider_resp.interact_pointer_pos() {
-                        let t = ((pos.y - slider.top()) / slider_h).clamp(0.0, 1.0);
-                        preview.zoom = preview_zoom_from_slider(t);
-                    }
-                }
-                let track = Rect::from_center_size(slider.center(), Vec2::new(6.0, slider_h));
-                ui.painter().rect_filled(
-                    track,
-                    CornerRadius::same(3),
-                    Color32::from_white_alpha(90),
-                );
-                let handle_t = preview_slider_from_zoom(preview.zoom);
-                let handle_y = slider.top() + handle_t * slider_h;
-                ui.painter().circle_filled(
-                    Pos2::new(slider.center().x, handle_y),
-                    9.0,
-                    Color32::from_white_alpha(230),
-                );
-
-                let pointer_busy = ui.input(|i| i.pointer.any_down() || i.pointer.primary_clicked());
-                if preview.ignore_click_close {
-                    if !pointer_busy {
-                        preview.ignore_click_close = false;
-                    }
-                } else {
-                    let clicked = ui.input(|i| i.pointer.primary_clicked());
-                    let dragged =
-                        ui.input(|i| i.pointer.any_down() && i.pointer.is_decidedly_dragging());
-                    let pos = ui.input(|i| i.pointer.interact_pos());
-                    if clicked && !dragged {
-                        let on_image = image_rect
-                            .zip(pos)
-                            .is_some_and(|(rect, pos)| rect.contains(pos));
-                        let on_close = pos.is_some_and(|pos| close_btn.contains(pos));
-                        let on_slider = pos.is_some_and(|pos| slider.expand(8.0).contains(pos));
-                        if !on_image && !on_close && !on_slider {
-                            close = true;
-                        }
-                    }
-                }
-            });
-        },
-    );
-
-    if close {
-        preview.close();
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        clamp_preview_zoom, decode_preview, insert_image_markdown, parse_body_parts,
-        preview_slider_from_zoom, preview_zoom_from_slider, remove_image_markdown, BodyPart,
-    };
     use rustick_core::{Note, NoteStore};
     use rustick_store::SqliteStore;
     use uuid::Uuid;
-
-    #[test]
-    fn image_markdown_is_inserted_at_the_cursor() {
-        let mut body = "上文\n下文".to_string();
-        let cursor = "上文\n".chars().count();
-        let id = Uuid::nil();
-        insert_image_markdown(&mut body, cursor, id, "a.png");
-        let parts = parse_body_parts(&body);
-        assert!(
-            matches!(&parts[0], BodyPart::Text(text) if text.contains("上文")),
-            "{parts:?}"
-        );
-        assert!(
-            matches!(&parts[1], BodyPart::Image { id: got, .. } if *got == id),
-            "{parts:?}"
-        );
-        assert!(
-            matches!(parts.last(), Some(BodyPart::Text(text)) if text.contains("下文")),
-            "{parts:?}"
-        );
-    }
-
-    #[test]
-    fn removing_image_keeps_surrounding_text() {
-        let mut body = "上文\n下文".to_string();
-        let id = Uuid::nil();
-        insert_image_markdown(&mut body, "上文\n".chars().count(), id, "a.png");
-        remove_image_markdown(&mut body, id);
-        assert!(!body.contains("attachment://"), "{body}");
-        assert!(body.contains("上文"), "{body}");
-        assert!(body.contains("下文"), "{body}");
-    }
-
-    #[test]
-    fn preview_image_is_downscaled() {
-        let img = image::RgbaImage::from_pixel(1200, 800, image::Rgba([12, 34, 56, 255]));
-        let mut bytes = Vec::new();
-        image::DynamicImage::ImageRgba8(img)
-            .write_to(
-                &mut std::io::Cursor::new(&mut bytes),
-                image::ImageFormat::Png,
-            )
-            .unwrap();
-        let preview = decode_preview(&bytes, 320).expect("decode");
-        assert!(preview.size[0] <= 320 && preview.size[1] <= 320);
-        assert!(preview.size[0] >= 200);
-        assert_eq!(preview.pixels.len(), preview.size[0] * preview.size[1]);
-    }
 
     #[test]
     fn sticky_text_area_uses_the_text_cursor() {
@@ -1991,15 +1291,17 @@ mod tests {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         crate::format_bar::show_markdown_editor(
                             ui,
-                            edit_id,
-                            0,
                             &mut source,
-                            egui::Color32::BLACK,
-                            8,
-                            Some(egui::vec2(ui.available_width(), 160.0)),
-                            None,
-                            true,
-                            egui::Margin::symmetric(16, 8),
+                            crate::format_bar::MdEditor {
+                                edit_id,
+                                part_index: 0,
+                                ink: egui::Color32::BLACK,
+                                rows: 8,
+                                min_size: Some(egui::vec2(ui.available_width(), 160.0)),
+                                hint: None,
+                                interactive: true,
+                                margin: egui::Margin::symmetric(16, 8),
+                            },
                         );
                         // sticky 在正文之后登记缩放热区，这里按同样顺序检查光标。
                         super::show_resize_handles(ui, ctx, note_id, false, egui::Color32::BLACK);
@@ -2034,15 +1336,17 @@ mod tests {
                         source = "买菜".to_string();
                         crate::format_bar::show_markdown_editor(
                             ui,
-                            edit_id,
-                            0,
                             &mut source,
-                            egui::Color32::BLACK,
-                            8,
-                            Some(egui::vec2(ui.available_width(), 160.0)),
-                            None,
-                            true,
-                            egui::Margin::symmetric(16, 8),
+                            crate::format_bar::MdEditor {
+                                edit_id,
+                                part_index: 0,
+                                ink: egui::Color32::BLACK,
+                                rows: 8,
+                                min_size: Some(egui::vec2(ui.available_width(), 160.0)),
+                                hint: None,
+                                interactive: true,
+                                margin: egui::Margin::symmetric(16, 8),
+                            },
                         );
                         super::show_resize_handles(ui, ctx, note_id, false, egui::Color32::BLACK);
                         viewport_icon = ui.ctx().output(|o| o.cursor_icon);
@@ -2072,15 +1376,17 @@ mod tests {
                             .show(ui, |ui| {
                                 crate::format_bar::show_markdown_editor(
                                     ui,
-                                    edit_id,
-                                    0,
                                     &mut source,
-                                    egui::Color32::BLACK,
-                                    8,
-                                    Some(egui::vec2(ui.available_width(), 160.0)),
-                                    None,
-                                    true,
-                                    egui::Margin::symmetric(16, 8),
+                                    crate::format_bar::MdEditor {
+                                        edit_id,
+                                        part_index: 0,
+                                        ink: egui::Color32::BLACK,
+                                        rows: 8,
+                                        min_size: Some(egui::vec2(ui.available_width(), 160.0)),
+                                        hint: None,
+                                        interactive: true,
+                                        margin: egui::Margin::symmetric(16, 8),
+                                    },
                                 );
                             });
                         super::show_resize_handles(ui, ctx, note_id, false, egui::Color32::BLACK);
@@ -2103,15 +1409,17 @@ mod tests {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         crate::format_bar::show_markdown_editor(
                             ui,
-                            edit_id,
-                            0,
                             &mut source,
-                            egui::Color32::BLACK,
-                            8,
-                            Some(egui::vec2(ui.available_width(), 160.0)),
-                            None,
-                            true,
-                            egui::Margin::symmetric(16, 8),
+                            crate::format_bar::MdEditor {
+                                edit_id,
+                                part_index: 0,
+                                ink: egui::Color32::BLACK,
+                                rows: 8,
+                                min_size: Some(egui::vec2(ui.available_width(), 160.0)),
+                                hint: None,
+                                interactive: true,
+                                margin: egui::Margin::symmetric(16, 8),
+                            },
                         );
                         super::show_resize_handles(ui, ctx, note_id, false, egui::Color32::BLACK);
                         icon = ui.ctx().output(|o| o.cursor_icon);
@@ -2150,40 +1458,5 @@ mod tests {
         super::flush_note(&store, &mut state);
         assert_eq!(store.get_note(note.id).unwrap().unwrap().body, "继续编辑");
         assert_eq!(store.list_notes().unwrap().len(), 2);
-    }
-
-    #[test]
-    fn synced_image_survives_while_an_old_body_is_open() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SqliteStore::open(&dir.path().join("t.db")).unwrap();
-        let mut note = Note::new("图");
-        store.upsert_note(&note).unwrap();
-        let att = store.add_attachment(note.id, "a.png", "image/png", b"img").unwrap();
-        note.body = Note::attachment_markdown(att.id, "a.png");
-        store.upsert_note(&note).unwrap();
-
-        super::remove_forgotten_attachments(&store, note.id, "旧正文", &[]);
-        assert_eq!(store.list_attachments(note.id).unwrap().len(), 1);
-
-        note.body.clear();
-        store.upsert_note(&note).unwrap();
-        super::remove_forgotten_attachments(&store, note.id, "", &[]);
-        assert!(store.list_attachments(note.id).unwrap().is_empty());
-    }
-
-    #[test]
-    fn preview_zoom_stays_within_range() {
-        assert_eq!(clamp_preview_zoom(1.0), 1.0);
-        assert_eq!(clamp_preview_zoom(0.01), 0.2);
-        assert_eq!(clamp_preview_zoom(20.0), 8.0);
-    }
-
-    #[test]
-    fn preview_slider_maps_top_to_zoom_in_and_bottom_to_zoom_out() {
-        assert!((preview_zoom_from_slider(0.0) - 8.0).abs() < 0.001);
-        assert!((preview_zoom_from_slider(1.0) - 0.2).abs() < 0.001);
-        let zoom = 1.0;
-        let restored = preview_zoom_from_slider(preview_slider_from_zoom(zoom));
-        assert!((restored - zoom).abs() < 0.001, "{restored}");
     }
 }

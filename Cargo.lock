@@ -3859,6 +3859,7 @@ name = "rustick-core"
 version = "0.1.3"
 dependencies = [
  "chrono",
+ "rusqlite",
  "serde",
  "thiserror 2.0.21",
  "uuid",

@@ -10,7 +10,7 @@ name = "rustick-server"
 path = "src/main.rs"
 
 [dependencies]
-rustick-core = { workspace = true }
+rustick-core = { workspace = true, features = ["sqlite"] }
 argon2 = { workspace = true }
 axum = { workspace = true }
 chrono = { workspace = true }

@@ -266,13 +266,8 @@ fn auth_user(state: &AppState, headers: &HeaderMap) -> Result<Uuid, ApiError> {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     let token = value.strip_prefix("Bearer ").unwrap_or("");
-    if token.is_empty() {
-        return Err(ApiError::unauthorized());
-    }
-    state
-        .db
-        .user_id_for_token(token)
-        .map_err(|_| ApiError::unauthorized())
+    // rustick-server/src/db.rs ServerDb::user_id_for_token
+    Ok(state.db.user_id_for_token(token)?)
 }
 
 fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -293,13 +288,6 @@ struct ApiError {
 }
 
 impl ApiError {
-    fn unauthorized() -> Self {
-        Self {
-            status: StatusCode::UNAUTHORIZED,
-            message: "unauthorized".into(),
-        }
-    }
-
     fn bad_request(message: &str) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
@@ -318,12 +306,13 @@ impl ApiError {
 impl From<StoreError> for ApiError {
     fn from(err: StoreError) -> Self {
         let message = err.to_string();
-        let status = if message.contains("unauthorized") {
-            StatusCode::UNAUTHORIZED
-        } else if message.contains("invalid") || message.contains("already exists") {
-            StatusCode::BAD_REQUEST
-        } else {
-            StatusCode::INTERNAL_SERVER_ERROR
+        let status = match err {
+            StoreError::Unauthorized => StatusCode::UNAUTHORIZED,
+            StoreError::Invalid(_) => StatusCode::BAD_REQUEST,
+            StoreError::NotFound(_) => StatusCode::NOT_FOUND,
+            StoreError::Database(_) | StoreError::Corrupt(_) | StoreError::Io(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
         };
         Self { status, message }
     }
@@ -338,5 +327,51 @@ impl IntoResponse for ApiError {
             }),
         )
             .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn errors_map_to_http_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState {
+            db: open_db(dir.path()).unwrap(),
+            hubs: Default::default(),
+        };
+        let body = |username: &str, password: &str| {
+            Json(AuthRequest {
+                username: username.into(),
+                password: password.into(),
+                device_id: None,
+            })
+        };
+        let auth = register(State(state.clone()), body("alice", "secret1")).await.ok().unwrap();
+        let error = register(State(state.clone()), body("alice", "secret1")).await.err().unwrap();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert!(error.message.contains("username already exists"));
+        let error = register(State(state.clone()), body("bob", "short")).await.err().unwrap();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        let error = login(State(state.clone()), body("alice", "wrong-password")).await.err().unwrap();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+
+        let mut headers = HeaderMap::new();
+        assert_eq!(auth_user(&state, &headers).err().unwrap().status, StatusCode::UNAUTHORIZED);
+        headers.insert(header::AUTHORIZATION, "Bearer nope".parse().unwrap());
+        let error = auth_user(&state, &headers).err().unwrap();
+        assert_eq!((error.status, error.message.as_str()), (StatusCode::UNAUTHORIZED, "unauthorized"));
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {}", auth.0.token).parse().unwrap(),
+        );
+        assert!(auth_user(&state, &headers).is_ok());
+
+        // 数据库故障不能报成 401，否则客户端会误以为登录失效。
+        let conn = rusqlite::Connection::open(dir.path().join("server.db")).unwrap();
+        conn.execute_batch("DROP TABLE tokens").unwrap();
+        let error = auth_user(&state, &headers).err().unwrap();
+        assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

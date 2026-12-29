@@ -6,7 +6,7 @@ license.workspace = true
 description = "SQLite storage for Rustick"
 
 [dependencies]
-rustick-core = { workspace = true }
+rustick-core = { workspace = true, features = ["sqlite"] }
 aes-gcm = { workspace = true }
 chrono = { workspace = true }
 directories = { workspace = true }

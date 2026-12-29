@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use rustick_core::AppSettings;
 use rustick_store::SqliteStore;
-use rustick_sync::{disconnect, listen_cursors, login, register, sync_once, SyncConfig};
+use rustick_sync::{disconnect, listen_cursors, login, register, sync_once, SyncConfig, SyncError};
 
 #[derive(Debug, Clone)]
 pub enum SyncCommand {
@@ -53,7 +53,11 @@ impl SyncWorker {
     pub fn start(db_path: std::path::PathBuf, settings: AppSettings, command: SyncCommand) -> Self {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
-            let event = run_command(&db_path, &settings, command);
+            let event = run_command(&db_path, &settings, command).unwrap_or_else(|err| {
+                SyncEvent::Failed {
+                    message: err.to_string(),
+                }
+            });
             let _ = tx.send(event);
         });
         Self { rx }
@@ -140,105 +144,53 @@ impl Drop for LiveWatch {
     }
 }
 
-fn run_command(db_path: &std::path::Path, settings: &AppSettings, command: SyncCommand) -> SyncEvent {
-    let store = match SqliteStore::open(db_path) {
-        Ok(store) => store,
-        Err(err) => {
-            return SyncEvent::Failed {
-                message: err.to_string(),
-            }
-        }
-    };
-    match command {
-        SyncCommand::Disconnect => match disconnect(&store) {
-            Ok(()) => SyncEvent::Disconnected,
-            Err(err) => SyncEvent::Failed {
-                message: err.to_string(),
-            },
-        },
-        SyncCommand::Register | SyncCommand::Connect | SyncCommand::SyncNow => {
-            let mut meta = store.get_sync_meta().unwrap_or_default();
-            if settings.server_url.trim().is_empty() || settings.username.trim().is_empty() {
-                return SyncEvent::Failed {
-                    message: "missing server or username".into(),
-                };
-            }
-            if settings.password.is_empty() && meta.token.is_empty() {
-                return SyncEvent::Failed {
-                    message: "missing password".into(),
-                };
-            }
-            let config = SyncConfig {
-                server_url: settings.server_url.clone(),
-                username: settings.username.clone(),
-                password: settings.password.clone(),
-                token: meta.token.clone(),
-                device_id: settings.device_id,
-            };
-            if matches!(command, SyncCommand::Register) {
-                match register(&config) {
-                    Ok(auth) => {
-                        meta.token = auth.token;
-                        // 新账号里没有数据；清空地址，让 rustick-sync/src/lib.rs sync_once 按换服务器处理。
-                        meta.server_url.clear();
-                        let _ = store.save_sync_meta(&meta);
-                    }
-                    Err(err) => {
-                        return SyncEvent::Failed {
-                            message: err.to_string(),
-                        }
-                    }
-                }
-            } else if matches!(command, SyncCommand::Connect) || meta.token.is_empty() {
-                match login(&config) {
-                    Ok(auth) => {
-                        meta.token = auth.token;
-                        // 地址和账号留给 rustick-sync/src/lib.rs sync_once 比较后再保存。
-                        let _ = store.save_sync_meta(&meta);
-                    }
-                    Err(err) => {
-                        return SyncEvent::Failed {
-                            message: err.to_string(),
-                        }
-                    }
-                }
-            }
-            let meta = store.get_sync_meta().unwrap_or_default();
-            let config = SyncConfig {
-                server_url: settings.server_url.clone(),
-                username: settings.username.clone(),
-                password: settings.password.clone(),
-                token: meta.token.clone(),
-                device_id: settings.device_id,
-            };
-            match sync_once(&store, &config) {
-                Ok(report) => {
-                    if matches!(command, SyncCommand::SyncNow) {
-                        SyncEvent::Synced {
-                            message: format!(
-                                "pulled {}, pushed {}, conflicts {}",
-                                report.pulled, report.pushed, report.conflicts
-                            ),
-                            pulled: report.pulled,
-                            conflicts: report.conflicts,
-                        }
-                    } else {
-                        SyncEvent::Connected {
-                            message: format!(
-                                "pulled {}, pushed {}, conflicts {}",
-                                report.pulled, report.pushed, report.conflicts
-                            ),
-                            pulled: report.pulled,
-                            conflicts: report.conflicts,
-                        }
-                    }
-                }
-                Err(err) => SyncEvent::Failed {
-                    message: err.to_string(),
-                },
-            }
-        }
+fn run_command(
+    db_path: &std::path::Path,
+    settings: &AppSettings,
+    command: SyncCommand,
+) -> Result<SyncEvent, SyncError> {
+    let store = SqliteStore::open(db_path)?;
+    if matches!(command, SyncCommand::Disconnect) {
+        disconnect(&store)?;
+        return Ok(SyncEvent::Disconnected);
     }
+    let mut meta = store.get_sync_meta()?;
+    if settings.server_url.trim().is_empty() || settings.username.trim().is_empty() {
+        return Err(SyncError::Message("missing server or username".into()));
+    }
+    if settings.password.is_empty() && meta.token.is_empty() {
+        return Err(SyncError::Message("missing password".into()));
+    }
+    let mut config = SyncConfig {
+        server_url: settings.server_url.clone(),
+        username: settings.username.clone(),
+        password: settings.password.clone(),
+        token: meta.token.clone(),
+        device_id: settings.device_id,
+    };
+    if matches!(command, SyncCommand::Register) {
+        meta.token = register(&config)?.token;
+        // 新账号里没有数据；清空地址，让 rustick-sync/src/lib.rs sync_once 按换服务器处理。
+        meta.server_url.clear();
+        store.save_sync_meta(&meta)?;
+    } else if matches!(command, SyncCommand::Connect) || meta.token.is_empty() {
+        meta.token = login(&config)?.token;
+        // 地址和账号留给 rustick-sync/src/lib.rs sync_once 比较后再保存。
+        store.save_sync_meta(&meta)?;
+    }
+    config.token = meta.token;
+    // rustick-sync/src/lib.rs sync_once
+    let report = sync_once(&store, &config)?;
+    let message = format!(
+        "pulled {}, pushed {}, conflicts {}",
+        report.pulled, report.pushed, report.conflicts
+    );
+    let (pulled, conflicts) = (report.pulled, report.conflicts);
+    Ok(if matches!(command, SyncCommand::SyncNow) {
+        SyncEvent::Synced { message, pulled, conflicts }
+    } else {
+        SyncEvent::Connected { message, pulled, conflicts }
+    })
 }
 
 #[cfg(test)]
@@ -280,7 +232,7 @@ mod tests {
             password: "secret1".into(),
             ..Default::default()
         };
-        let event = run_command(&db, &settings, SyncCommand::Register);
+        let event = run_command(&db, &settings, SyncCommand::Register).unwrap();
         assert!(matches!(event, SyncEvent::Connected { .. }), "{event:?}");
 
         let other_dir = tempfile::tempdir().unwrap();
@@ -289,13 +241,13 @@ mod tests {
         let theirs = Note::new("theirs");
         other.upsert_note(&theirs).unwrap();
         settings.server_url = second;
-        let event = run_command(&other_db, &settings, SyncCommand::Register);
+        let event = run_command(&other_db, &settings, SyncCommand::Register).unwrap();
         assert!(matches!(event, SyncEvent::Connected { .. }), "{event:?}");
 
-        let event = run_command(&db, &settings, SyncCommand::Connect);
+        let event = run_command(&db, &settings, SyncCommand::Connect).unwrap();
         assert!(matches!(event, SyncEvent::Connected { .. }), "{event:?}");
         assert!(store.get_note(theirs.id).unwrap().is_some());
-        run_command(&other_db, &settings, SyncCommand::SyncNow);
+        run_command(&other_db, &settings, SyncCommand::SyncNow).unwrap();
         assert!(other.get_note(mine.id).unwrap().is_some());
     }
 

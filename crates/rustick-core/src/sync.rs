@@ -68,25 +68,13 @@ pub struct AttachmentUploadMeta {
     pub sha256: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SyncMeta {
     pub cursor: i64,
     pub last_sync_at: Option<DateTime<Utc>>,
     pub token: String,
     pub username: String,
     pub server_url: String,
-}
-
-impl Default for SyncMeta {
-    fn default() -> Self {
-        Self {
-            cursor: 0,
-            last_sync_at: None,
-            token: String::new(),
-            username: String::new(),
-            server_url: String::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]

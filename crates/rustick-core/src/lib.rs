@@ -1,6 +1,8 @@
 //! Core models and storage traits for Rustick.
 
 pub mod model;
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
 pub mod store;
 pub mod sync;
 

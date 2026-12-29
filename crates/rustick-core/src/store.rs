@@ -16,6 +16,8 @@ pub enum StoreError {
     NotFound(String),
     #[error("invalid data: {0}")]
     Invalid(String),
+    #[error("unauthorized")]
+    Unauthorized,
 }
 
 pub trait NoteStore: Send + Sync {

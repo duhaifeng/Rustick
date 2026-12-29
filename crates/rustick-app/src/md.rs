@@ -654,23 +654,26 @@ fn parse_inline(
             *i = next;
             continue;
         }
-        if let Some(next) = parse_wrapped(chars, *i, end, style, out, "***", |s| {
-            s.bold = true;
-            s.italic = true;
-        }) {
+        if let Some(next) = parse_wrapped(
+            chars,
+            *i..end,
+            "***",
+            Style { bold: true, italic: true, ..*style },
+            out,
+        ) {
             *i = next;
             continue;
         }
-        if let Some(next) = parse_wrapped(chars, *i, end, style, out, "**", |s| s.bold = true) {
+        if let Some(next) = parse_wrapped(chars, *i..end, "**", Style { bold: true, ..*style }, out) {
             *i = next;
             continue;
         }
-        if let Some(next) = parse_wrapped(chars, *i, end, style, out, "~~", |s| s.strike = true) {
+        if let Some(next) = parse_wrapped(chars, *i..end, "~~", Style { strike: true, ..*style }, out) {
             *i = next;
             continue;
         }
         if chars[*i] == '*' {
-            if let Some(next) = parse_wrapped(chars, *i, end, style, out, "*", |s| s.italic = true) {
+            if let Some(next) = parse_wrapped(chars, *i..end, "*", Style { italic: true, ..*style }, out) {
                 *i = next;
                 continue;
             }
@@ -684,27 +687,23 @@ fn parse_inline(
     }
 }
 
+/// 解析成对标记包住的文字，`inner` 是标记内的样式。
 fn parse_wrapped(
     chars: &[char],
-    start: usize,
-    end: usize,
-    style: &Style,
-    out: &mut Vec<StyledChar>,
+    range: std::ops::Range<usize>,
     marker: &str,
-    apply: impl Fn(&mut Style),
+    mut inner: Style,
+    out: &mut Vec<StyledChar>,
 ) -> Option<usize> {
     let marker: Vec<char> = marker.chars().collect();
-    if !starts_with(chars, start, end, &marker) {
+    if !starts_with(chars, range.start, range.end, &marker) {
         return None;
     }
-    let inner_start = start + marker.len();
-    let close = find_marker(chars, inner_start, end, &marker)?;
-    if close == inner_start {
+    let mut i = range.start + marker.len();
+    let close = find_marker(chars, i, range.end, &marker)?;
+    if close == i {
         return None;
     }
-    let mut inner = *style;
-    apply(&mut inner);
-    let mut i = inner_start;
     parse_inline(chars, &mut i, close, &mut inner, out);
     Some(close + marker.len())
 }

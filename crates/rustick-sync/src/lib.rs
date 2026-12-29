@@ -2,8 +2,9 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 
 use chrono::Utc;
-use reqwest::blocking::Client;
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::blocking::{Client, RequestBuilder, Response};
+use reqwest::header::{ACCEPT, CONTENT_TYPE};
+use reqwest::StatusCode;
 use rustick_core::{
     ApiErrorBody, Attachment, AuthRequest, AuthResponse, ConflictResponse, GroupRecord, Note,
     NoteStore, PutNoteResponse, StoreError, SyncPullResponse,
@@ -16,14 +17,13 @@ use uuid::Uuid;
 pub enum SyncError {
     #[error("{0}")]
     Message(String),
+    /// 登录已失效，需要重新登录。
+    #[error("unauthorized")]
+    Unauthorized,
+    #[error(transparent)]
+    Http(#[from] reqwest::Error),
     #[error(transparent)]
     Store(#[from] StoreError),
-}
-
-impl SyncError {
-    fn msg(text: impl Into<String>) -> Self {
-        Self::Message(text.into())
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -35,7 +35,7 @@ pub struct SyncConfig {
     pub device_id: Uuid,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SyncReport {
     pub pulled: usize,
     pub pushed: usize,
@@ -48,20 +48,33 @@ pub fn normalize_url(url: &str) -> String {
 }
 
 fn client() -> Result<Client, SyncError> {
-    Client::builder()
+    Ok(Client::builder()
         .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| SyncError::msg(e.to_string()))
+        .build()?)
 }
 
-fn api_error(status: reqwest::StatusCode, body: &str) -> SyncError {
-    if let Ok(parsed) = serde_json::from_str::<ApiErrorBody>(body) {
-        SyncError::msg(parsed.error)
-    } else if body.is_empty() {
-        SyncError::msg(format!("http {status}"))
-    } else {
-        SyncError::msg(body.to_string())
+/// 非成功状态转成错误，优先用服务端返回的说明。
+fn check(response: Response) -> Result<Response, SyncError> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
     }
+    if status == StatusCode::UNAUTHORIZED {
+        return Err(SyncError::Unauthorized);
+    }
+    let body = response.text().unwrap_or_default();
+    Err(SyncError::Message(
+        match serde_json::from_str::<ApiErrorBody>(&body) {
+            Ok(parsed) => parsed.error,
+            Err(_) if body.is_empty() => format!("http {status}"),
+            Err(_) => body,
+        },
+    ))
+}
+
+/// 带上登录凭证发送。
+fn send(config: &SyncConfig, request: RequestBuilder) -> Result<Response, SyncError> {
+    Ok(request.bearer_auth(&config.token).send()?)
 }
 
 pub fn register(config: &SyncConfig) -> Result<AuthResponse, SyncError> {
@@ -81,14 +94,8 @@ fn auth_request(config: &SyncConfig, path: &str) -> Result<AuthResponse, SyncErr
             password: config.password.clone(),
             device_id: Some(config.device_id),
         })
-        .send()
-        .map_err(|e| SyncError::msg(e.to_string()))?;
-    let status = response.status();
-    let body = response.text().map_err(|e| SyncError::msg(e.to_string()))?;
-    if !status.is_success() {
-        return Err(api_error(status, &body));
-    }
-    serde_json::from_str(&body).map_err(|e| SyncError::msg(e.to_string()))
+        .send()?;
+    Ok(check(response)?.json()?)
 }
 
 /// 订阅服务端 cursor 推送。连上后先收到当前 cursor，之后每次写入再收到新值。
@@ -99,27 +106,14 @@ pub fn listen_cursors(
     should_continue: impl Fn() -> bool,
 ) -> Result<(), SyncError> {
     if config.token.trim().is_empty() {
-        return Err(SyncError::msg("unauthorized"));
+        return Err(SyncError::Unauthorized);
     }
     let client = Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| SyncError::msg(e.to_string()))?;
+        .build()?;
     let url = format!("{}/v1/sync/events", normalize_url(&config.server_url));
-    let response = client
-        .get(url)
-        .header(AUTHORIZATION, format!("Bearer {}", config.token))
-        .header(ACCEPT, "text/event-stream")
-        .send()
-        .map_err(|e| SyncError::msg(e.to_string()))?;
-    let status = response.status();
-    if status.as_u16() == 401 {
-        return Err(SyncError::msg("unauthorized"));
-    }
-    if !status.is_success() {
-        let body = response.text().unwrap_or_default();
-        return Err(api_error(status, &body));
-    }
+    let request = client.get(url).header(ACCEPT, "text/event-stream");
+    let response = check(send(config, request)?)?;
     let mut reader = BufReader::new(response);
     let mut line = String::new();
     let mut data = String::new();
@@ -127,7 +121,7 @@ pub fn listen_cursors(
         line.clear();
         let read = reader
             .read_line(&mut line)
-            .map_err(|e| SyncError::msg(e.to_string()))?;
+            .map_err(|e| SyncError::Message(e.to_string()))?;
         if read == 0 {
             return Ok(());
         }
@@ -155,69 +149,57 @@ pub fn listen_cursors(
 
 pub fn health(server_url: &str) -> Result<(), SyncError> {
     let url = format!("{}/v1/health", normalize_url(server_url));
-    let response = client()?
-        .get(url)
-        .send()
-        .map_err(|e| SyncError::msg(e.to_string()))?;
+    let response = client()?.get(url).send()?;
     if response.status().is_success() {
         Ok(())
     } else {
-        Err(SyncError::msg(format!("http {}", response.status())))
+        Err(SyncError::Message(format!("http {}", response.status())))
     }
 }
 
 pub fn sync_once(store: &SqliteStore, config: &SyncConfig) -> Result<SyncReport, SyncError> {
-    let mut token = config.token.clone();
-    if token.is_empty() {
-        token = login(config)?.token;
+    let mut config = config.clone();
+    config.server_url = normalize_url(&config.server_url);
+    if config.token.is_empty() {
+        config.token = login(&config)?.token;
     }
     let mut meta = store.get_sync_meta()?;
-    if meta.server_url != normalize_url(&config.server_url) || meta.username != config.username {
+    if meta.server_url != config.server_url || meta.username != config.username {
         // rustick-store/src/sqlite.rs SqliteStore::clear_note_sync
         store.clear_note_sync()?;
         meta.cursor = 0;
     }
-    meta.server_url = normalize_url(&config.server_url);
+    meta.server_url = config.server_url.clone();
     meta.username = config.username.clone();
-    meta.token = token.clone();
+    meta.token = config.token.clone();
     store.save_sync_meta(&meta)?;
 
-    let pull = match pull_changes(config, &token, meta.cursor) {
-        Ok(pull) => pull,
-        Err(err) if err.to_string().contains("unauthorized") => {
-            token = login(config)?.token;
-            meta.token = token.clone();
+    let pull = match pull_changes(&config, meta.cursor) {
+        Err(SyncError::Unauthorized) => {
+            config.token = login(&config)?.token;
+            meta.token = config.token.clone();
             store.save_sync_meta(&meta)?;
-            pull_changes(config, &token, meta.cursor)?
+            pull_changes(&config, meta.cursor)?
         }
-        Err(err) => return Err(err),
+        result => result?,
     };
-    let mut pulled = 0;
-    let mut conflicts = 0;
-    apply_pull(
-        store,
-        config,
-        &token,
-        &pull,
-        &mut pulled,
-        &mut conflicts,
-    )?;
+    let mut report = SyncReport::default();
+    apply_pull(store, &config, &pull, &mut report)?;
 
-    let mut pushed = 0;
     for group in store.list_groups_for_sync()? {
-        put_group(config, &token, &group)?;
-        pushed += 1;
+        put_group(&config, &group)?;
+        report.pushed += 1;
     }
 
     for note in store.list_notes_for_sync()? {
         if !store.note_is_dirty(&note)? {
             continue;
         }
-        match put_note(config, &token, &note)? {
+        match put_note(&config, &note)? {
             PutResult::Accepted(saved) => {
                 // 只记同步状态，不写回便签：上传期间本地可能又改过。
                 store.mark_note_synced(&saved)?;
-                pushed += 1;
+                report.pushed += 1;
             }
             PutResult::Conflict(remote) => {
                 // 上传期间本地可能又改过，副本要用库里最新的内容。
@@ -225,14 +207,14 @@ pub fn sync_once(store: &SqliteStore, config: &SyncConfig) -> Result<SyncReport,
                 make_conflict_copy(store, &local)?;
                 store.upsert_note(&remote)?;
                 store.mark_note_synced(&remote)?;
-                conflicts += 1;
+                report.conflicts += 1;
             }
         }
     }
 
     // Incremental pull only lists attachments changed since the cursor; decide uploads
     // against the full remote snapshot so idle syncs do not rewrite existing files.
-    let snapshot = pull_changes(config, &token, 0)?;
+    let snapshot = pull_changes(&config, 0)?;
     let remote_attachments: HashMap<Uuid, &Attachment> =
         snapshot.attachments.iter().map(|att| (att.id, att)).collect();
     let local_attachments = store.list_all_attachments()?;
@@ -254,41 +236,29 @@ pub fn sync_once(store: &SqliteStore, config: &SyncConfig) -> Result<SyncReport,
         };
         if needs_upload {
             let bytes = store.read_attachment_bytes(att)?;
-            upload_attachment(config, &token, att, &bytes)?;
-            pushed += 1;
+            upload_attachment(&config, att, &bytes)?;
+            report.pushed += 1;
         }
     }
 
     // rustick-store/src/sqlite.rs SqliteStore::list_deleted_attachments
     for id in store.list_deleted_attachments()? {
-        delete_attachment(config, &token, id)?;
+        delete_attachment(&config, id)?;
         store.clear_deleted_attachment(id)?;
-        pushed += 1;
+        report.pushed += 1;
     }
 
     // Apply anything that arrived while we were pushing, then advance the cursor.
-    let after_pull = pull_changes(config, &token, pull.cursor)?;
-    apply_pull(
-        store,
-        config,
-        &token,
-        &after_pull,
-        &mut pulled,
-        &mut conflicts,
-    )?;
+    let after_pull = pull_changes(&config, pull.cursor)?;
+    apply_pull(store, &config, &after_pull, &mut report)?;
 
     // 只能推进到已经应用过的位置，否则期间到达的修改会被永久跳过。
     meta.cursor = after_pull.cursor;
     meta.last_sync_at = Some(Utc::now());
-    meta.token = token.clone();
     store.save_sync_meta(&meta)?;
 
-    Ok(SyncReport {
-        pulled,
-        pushed,
-        conflicts,
-        token,
-    })
+    report.token = config.token;
+    Ok(report)
 }
 
 enum ApplyResult {
@@ -300,21 +270,19 @@ enum ApplyResult {
 fn apply_pull(
     store: &SqliteStore,
     config: &SyncConfig,
-    token: &str,
     pull: &SyncPullResponse,
-    pulled: &mut usize,
-    conflicts: &mut usize,
+    report: &mut SyncReport,
 ) -> Result<(), SyncError> {
     for group in &pull.groups {
         apply_remote_group(store, group)?;
-        *pulled += 1;
+        report.pulled += 1;
     }
     for remote in &pull.notes {
         match apply_remote_note(store, remote)? {
-            ApplyResult::Pulled => *pulled += 1,
+            ApplyResult::Pulled => report.pulled += 1,
             ApplyResult::Conflict => {
-                *pulled += 1;
-                *conflicts += 1;
+                report.pulled += 1;
+                report.conflicts += 1;
             }
             ApplyResult::Unchanged => {}
         }
@@ -337,9 +305,9 @@ fn apply_pull(
             None => true,
         };
         if needs_download {
-            let bytes = download_attachment(config, token, att.id)?;
+            let bytes = download_attachment(config, att.id)?;
             store.put_attachment(att, &bytes)?;
-            *pulled += 1;
+            report.pulled += 1;
         }
     }
     Ok(())
@@ -360,48 +328,30 @@ fn apply_remote_group(store: &SqliteStore, remote: &GroupRecord) -> Result<(), S
 }
 
 fn apply_remote_note(store: &SqliteStore, remote: &Note) -> Result<ApplyResult, SyncError> {
-    let Some(local) = store.get_note(remote.id)? else {
-        store.upsert_note(remote)?;
-        store.mark_note_synced(remote)?;
-        if remote.is_purged() {
-            clear_note_attachments(store, remote.id)?;
+    let mut result = ApplyResult::Pulled;
+    if let Some(local) = store.get_note(remote.id)? {
+        if local.sync_fingerprint() == remote.sync_fingerprint() {
+            store.mark_note_synced(&local)?;
+            return Ok(ApplyResult::Unchanged);
         }
-        return Ok(ApplyResult::Pulled);
-    };
-    if local.sync_fingerprint() == remote.sync_fingerprint() {
-        store.mark_note_synced(&local)?;
-        return Ok(ApplyResult::Unchanged);
-    }
-    let dirty = store.note_is_dirty(&local)?;
-    if !dirty {
-        store.upsert_note(remote)?;
-        store.mark_note_synced(remote)?;
-        if remote.is_purged() {
-            clear_note_attachments(store, remote.id)?;
+        if store.note_is_dirty(&local)? {
+            let synced = store.get_note_sync(local.id)?;
+            if synced.is_some_and(|state| state.synced_fingerprint == remote.sync_fingerprint()) {
+                // 只有本地改过，稍后上传。
+                return Ok(ApplyResult::Unchanged);
+            }
+            make_conflict_copy(store, &local)?;
+            result = ApplyResult::Conflict;
         }
-        return Ok(ApplyResult::Pulled);
     }
-    let remote_changed = match store.get_note_sync(local.id)? {
-        Some(state) => state.synced_fingerprint != remote.sync_fingerprint(),
-        None => true,
-    };
-    if remote_changed {
-        make_conflict_copy(store, &local)?;
-        store.upsert_note(remote)?;
-        store.mark_note_synced(remote)?;
-        if remote.is_purged() {
-            clear_note_attachments(store, remote.id)?;
+    store.upsert_note(remote)?;
+    store.mark_note_synced(remote)?;
+    if remote.is_purged() {
+        for att in store.list_attachments(remote.id)? {
+            store.remove_attachment(att.id)?;
         }
-        return Ok(ApplyResult::Conflict);
     }
-    Ok(ApplyResult::Unchanged)
-}
-
-fn clear_note_attachments(store: &SqliteStore, note_id: Uuid) -> Result<(), SyncError> {
-    for att in store.list_attachments(note_id)? {
-        store.remove_attachment(att.id)?;
-    }
-    Ok(())
+    Ok(result)
 }
 
 /// 把本地版本另存为一张“（冲突）”便签，附件一并复制。
@@ -437,25 +387,12 @@ pub fn make_conflict_copy(store: &SqliteStore, local: &Note) -> Result<Note, Syn
     Ok(copy)
 }
 
-fn pull_changes(config: &SyncConfig, token: &str, since: i64) -> Result<SyncPullResponse, SyncError> {
+fn pull_changes(config: &SyncConfig, since: i64) -> Result<SyncPullResponse, SyncError> {
     let url = format!(
         "{}/v1/sync?since={since}",
         normalize_url(&config.server_url)
     );
-    let response = client()?
-        .get(url)
-        .header(AUTHORIZATION, format!("Bearer {token}"))
-        .send()
-        .map_err(|e| SyncError::msg(e.to_string()))?;
-    let status = response.status();
-    let body = response.text().map_err(|e| SyncError::msg(e.to_string()))?;
-    if status.as_u16() == 401 {
-        return Err(SyncError::msg("unauthorized"));
-    }
-    if !status.is_success() {
-        return Err(api_error(status, &body));
-    }
-    serde_json::from_str(&body).map_err(|e| SyncError::msg(e.to_string()))
+    Ok(check(send(config, client()?.get(url))?)?.json()?)
 }
 
 enum PutResult {
@@ -463,115 +400,62 @@ enum PutResult {
     Conflict(Note),
 }
 
-fn put_note(config: &SyncConfig, token: &str, note: &Note) -> Result<PutResult, SyncError> {
+fn put_note(config: &SyncConfig, note: &Note) -> Result<PutResult, SyncError> {
     let url = format!(
         "{}/v1/notes/{}",
         normalize_url(&config.server_url),
         note.id
     );
-    let response = client()?
-        .put(url)
-        .header(AUTHORIZATION, format!("Bearer {token}"))
-        .json(note)
-        .send()
-        .map_err(|e| SyncError::msg(e.to_string()))?;
-    let status = response.status();
-    let body = response.text().map_err(|e| SyncError::msg(e.to_string()))?;
-    if status.as_u16() == 409 {
-        let conflict: ConflictResponse =
-            serde_json::from_str(&body).map_err(|e| SyncError::msg(e.to_string()))?;
-        return Ok(PutResult::Conflict(conflict.note));
+    let response = send(config, client()?.put(url).json(note))?;
+    if response.status() == StatusCode::CONFLICT {
+        return Ok(PutResult::Conflict(response.json::<ConflictResponse>()?.note));
     }
-    if !status.is_success() {
-        return Err(api_error(status, &body));
-    }
-    let saved: PutNoteResponse =
-        serde_json::from_str(&body).map_err(|e| SyncError::msg(e.to_string()))?;
+    let saved: PutNoteResponse = check(response)?.json()?;
     Ok(PutResult::Accepted(saved.note))
 }
 
-fn put_group(config: &SyncConfig, token: &str, group: &GroupRecord) -> Result<(), SyncError> {
+fn put_group(config: &SyncConfig, group: &GroupRecord) -> Result<(), SyncError> {
     let url = format!("{}/v1/groups", normalize_url(&config.server_url));
-    let response = client()?
-        .put(url)
-        .header(AUTHORIZATION, format!("Bearer {token}"))
-        .json(group)
-        .send()
-        .map_err(|e| SyncError::msg(e.to_string()))?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.text().unwrap_or_default();
-        return Err(api_error(status, &body));
-    }
+    check(send(config, client()?.put(url).json(group))?)?;
     Ok(())
 }
 
-fn upload_attachment(
-    config: &SyncConfig,
-    token: &str,
-    att: &Attachment,
-    bytes: &[u8],
-) -> Result<(), SyncError> {
+fn upload_attachment(config: &SyncConfig, att: &Attachment, bytes: &[u8]) -> Result<(), SyncError> {
     let url = format!(
         "{}/v1/attachments/{}",
         normalize_url(&config.server_url),
         att.id
     );
-    let response = client()?
+    let request = client()?
         .put(url)
-        .header(AUTHORIZATION, format!("Bearer {token}"))
         .header(CONTENT_TYPE, "application/octet-stream")
         .header("x-note-id", att.note_id.to_string())
         .header("x-filename", hex::encode(att.filename.as_bytes()))
         .header("x-mime", att.mime.clone())
         .header("x-sha256", att.sha256.clone())
         .header("x-created-at", att.created_at.to_rfc3339())
-        .body(bytes.to_vec())
-        .send()
-        .map_err(|e| SyncError::msg(e.to_string()))?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.text().unwrap_or_default();
-        return Err(api_error(status, &body));
-    }
+        .body(bytes.to_vec());
+    check(send(config, request)?)?;
     Ok(())
 }
 
-fn download_attachment(config: &SyncConfig, token: &str, id: Uuid) -> Result<Vec<u8>, SyncError> {
+fn download_attachment(config: &SyncConfig, id: Uuid) -> Result<Vec<u8>, SyncError> {
     let url = format!(
         "{}/v1/attachments/{id}",
         normalize_url(&config.server_url)
     );
-    let response = client()?
-        .get(url)
-        .header(AUTHORIZATION, format!("Bearer {token}"))
-        .send()
-        .map_err(|e| SyncError::msg(e.to_string()))?;
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().unwrap_or_default();
-        return Err(api_error(status, &body));
-    }
-    response
-        .bytes()
-        .map(|b| b.to_vec())
-        .map_err(|e| SyncError::msg(e.to_string()))
+    Ok(check(send(config, client()?.get(url))?)?.bytes()?.to_vec())
 }
 
-fn delete_attachment(config: &SyncConfig, token: &str, id: Uuid) -> Result<(), SyncError> {
+fn delete_attachment(config: &SyncConfig, id: Uuid) -> Result<(), SyncError> {
     let url = format!(
         "{}/v1/attachments/{id}",
         normalize_url(&config.server_url)
     );
-    let response = client()?
-        .delete(url)
-        .header(AUTHORIZATION, format!("Bearer {token}"))
-        .send()
-        .map_err(|e| SyncError::msg(e.to_string()))?;
-    if !response.status().is_success() && response.status().as_u16() != 404 {
-        let status = response.status();
-        let body = response.text().unwrap_or_default();
-        return Err(api_error(status, &body));
+    let response = send(config, client()?.delete(url))?;
+    // 服务器上本来就没有，也算删除成功。
+    if response.status() != StatusCode::NOT_FOUND {
+        check(response)?;
     }
     Ok(())
 }

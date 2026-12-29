@@ -1,32 +1,20 @@
-use std::collections::{HashMap, HashSet};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::collections::HashSet;
 
 use egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, Layout, Margin, Pos2, Rect, RichText,
-    Sense, Shape, Stroke, StrokeKind, UiBuilder, Vec2, ViewportBuilder, ViewportCommand,
-    ViewportId,
+    Sense, Shape, Stroke, StrokeKind, UiBuilder, Vec2,
 };
-use rustick_core::{
-    AppSettings, Note, NoteColor, NoteStore, MAX_FONT_SIZE, MAX_LINE_HEIGHT, MIN_FONT_SIZE, MIN_LINE_HEIGHT,
-};
+use rustick_core::{AppSettings, Note, NoteColor, NoteStore};
 use rustick_store::SqliteStore;
 use uuid::Uuid;
 
 use crate::app::AppAction;
+use crate::format_bar::BarColors;
 use crate::i18n::tr;
-use crate::sticky::{
-    decode_preview, ink_on, note_body_history_key, paper_rgb, parse_body_parts, parts_to_body,
-    remove_forgotten_attachments, remove_image_markdown, thumbnail_max_size, BodyPart, ImagePreview,
-};
+use crate::note_body::{show_note_body, NoteBodyState, NoteBodyView};
+use crate::settings::SettingsTab;
+use crate::sticky::{ink_on, menu_card, paper_rgb};
 use crate::theme::{self, palette, ACCENT, MENU_BAR_H, ON_ACCENT, TITLEBAR_H};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SettingsTab {
-    General,
-    Sync,
-    About,
-}
 
 
 enum DropTarget {
@@ -49,8 +37,8 @@ pub struct ManagerState {
     pub sync_flash_until: Option<std::time::Instant>,
     pub last_sync_at: Option<chrono::DateTime<chrono::Utc>>,
     pub settings_open: bool,
-    settings_tab: SettingsTab,
-    about_icon: Option<egui::TextureHandle>,
+    pub(crate) settings_tab: SettingsTab,
+    pub(crate) about_icon: Option<egui::TextureHandle>,
     selected: Option<Uuid>,
     pub(crate) edit_note: Option<Uuid>,
     edit_title: String,
@@ -61,7 +49,7 @@ pub struct ManagerState {
     title_origin: String,
     rename_from: Option<String>,
     rename_text: String,
-    settings_raise: bool,
+    pub(crate) settings_raise: bool,
     collapsed: HashSet<String>,
     dragging: Option<Uuid>,
     drop_targets: Vec<(Rect, DropTarget)>,
@@ -71,11 +59,7 @@ pub struct ManagerState {
     new_group_name: String,
     trash_open: bool,
     purge_confirm: Option<Uuid>,
-    textures: HashMap<Uuid, egui::TextureHandle>,
-    image_loads: HashMap<Uuid, mpsc::Receiver<Option<egui::ColorImage>>>,
-    image_failed: HashSet<Uuid>,
-    pub preview: ImagePreview,
-    format_bar: crate::format_bar::FormatBarState,
+    pub body_ui: NoteBodyState,
 }
 
 impl ManagerState {
@@ -112,11 +96,7 @@ impl ManagerState {
             new_group_name: String::new(),
             trash_open: false,
             purge_confirm: None,
-            textures: HashMap::new(),
-            image_loads: HashMap::new(),
-            image_failed: HashSet::new(),
-            preview: ImagePreview::new(),
-            format_bar: crate::format_bar::FormatBarState::new(),
+            body_ui: NoteBodyState::new(),
         }
     }
 
@@ -309,7 +289,6 @@ fn sync_button(ui: &mut egui::Ui, state: &ManagerState) -> egui::Response {
 pub fn show_manager(
     ui: &mut egui::Ui,
     notes: &[Note],
-    groups: &[String],
     store: &SqliteStore,
     state: &mut ManagerState,
     actions: &mut Vec<AppAction>,
@@ -489,7 +468,8 @@ pub fn show_manager(
                     }
 
                     // 分组列表：默认分组在前，其余按名称排序。空分组来自 groups 表，不随便签删光而消失。
-                    let mut names = groups.to_vec();
+                    // rustick-store/src/sqlite.rs SqliteStore::list_groups
+                    let mut names = store.list_groups().unwrap_or_default();
                     for note in notes {
                         if !note.group_name.is_empty()
                             && !names.iter().any(|name| name == &note.group_name)
@@ -525,7 +505,7 @@ pub fn show_manager(
                             continue;
                         }
                         any = true;
-                        show_group(ui, &name, &matched, selected_id, state, actions);
+                        show_group(ui, (&name, &matched), selected_id, state, actions);
                     }
                     if !any {
                         ui.add_space(24.0);
@@ -945,8 +925,7 @@ fn next_note_id(rows: &[(Rect, Uuid, String)], group: &str, current: Uuid) -> Op
 
 fn show_group(
     ui: &mut egui::Ui,
-    name: &str,
-    notes: &[&Note],
+    (name, notes): (&str, &[&Note]),
     selected: Option<Uuid>,
     state: &mut ManagerState,
     actions: &mut Vec<AppAction>,
@@ -1360,11 +1339,11 @@ fn show_preview(
         state.edit_body.clone_from(&note.body);
         state.edit_updated_at = Some(note.updated_at);
         state.title_origin.clone_from(&note.title);
-        state.preview.close();
-        state.format_bar.saved = None;
+        state.body_ui.preview.close();
+        state.body_ui.format_bar.saved = None;
     }
-    if state.preview.image.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-        state.preview.close();
+    if state.body_ui.preview.image.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.body_ui.preview.close();
     }
     // 深色主题下编辑区是深底，不能再用纸张上的墨色。
     let ink = if ui.visuals().dark_mode {
@@ -1373,8 +1352,6 @@ fn show_preview(
         ink_on(note.color)
     };
     let weak = ink.gamma_multiply(0.62);
-    let mut changed = false;
-    let mut focused = false;
     ui.spacing_mut().item_spacing.y = 2.0;
     let title = ui.add(
         egui::TextEdit::singleline(&mut state.edit_title)
@@ -1414,7 +1391,7 @@ fn show_preview(
     if title_enter && !title_esc {
         title.surrender_focus();
     }
-    focused |= title.has_focus() && !title_esc;
+    let title_focused = title.has_focus() && !title_esc;
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(
@@ -1460,224 +1437,33 @@ fn show_preview(
     });
     ui.add_space(8.0);
 
-    let ctx = ui.ctx().clone();
-    let mut ready = Vec::new();
-    for (id, rx) in &state.image_loads {
-        match rx.try_recv() {
-            Ok(image) => ready.push((*id, image)),
-            Err(mpsc::TryRecvError::Disconnected) => ready.push((*id, None)),
-            Err(mpsc::TryRecvError::Empty) => {}
-        }
-    }
-    for (id, image) in ready {
-        state.image_loads.remove(&id);
-        match image {
-            Some(image) => {
-                let handle = ctx.load_texture(format!("mgr-att-{id}"), image, Default::default());
-                state.textures.insert(id, handle);
-                state.image_failed.remove(&id);
-            }
-            None => {
-                state.image_failed.insert(id);
-            }
-        }
-    }
-    if !state.image_loads.is_empty() {
-        ctx.request_repaint_after(Duration::from_millis(50));
-    }
-
-    let history_key = note_body_history_key(note.id, "manager");
-    // rustick-app/src/format_bar.rs observe_note_body
-    crate::format_bar::observe_note_body(&ctx, history_key, &state.edit_body);
     let search_focused = ui.memory(|mem| mem.has_focus(egui::Id::new("manager-search")));
-    if !locked && !title.has_focus() && !search_focused {
-        // rustick-app/src/format_bar.rs apply_note_body_history_shortcuts
-        if crate::format_bar::apply_note_body_history_shortcuts(
-            ui,
-            history_key,
-            &mut state.edit_body,
-        ) {
-            changed = true;
-            focused = true;
-        }
-    }
-
-    let attachments = store.list_attachments(note.id).unwrap_or_default();
-    let mut parts = parse_body_parts(&state.edit_body);
-    let only_text = parts.len() == 1;
-    let mut delete_id = None;
-    let edit_h = ui.available_height().max(80.0);
-    let mut live_selection = None;
-    egui::ScrollArea::vertical()
-        .id_salt(("manager-body", note.id))
-        .auto_shrink([false, false])
-        .max_height(edit_h)
-        .show(ui, |ui| {
-            for index in 0..parts.len() {
-                match &parts[index] {
-                    BodyPart::Text(_) => {
-                        let mut text = match &parts[index] {
-                            BodyPart::Text(text) => text.clone(),
-                            BodyPart::Image { .. } => String::new(),
-                        };
-                        let visible_lines = crate::md::visible_text(&text).lines().count().max(1);
-                        let rows = if only_text { 8 } else { visible_lines };
-                        let min_size = if only_text {
-                            Some(Vec2::new(ui.available_width(), edit_h))
-                        } else {
-                            None
-                        };
-                        let hint = if only_text {
-                            Some(tr("写点什么", "Write something"))
-                        } else {
-                            None
-                        };
-                        // rustick-app/src/format_bar.rs show_markdown_editor
-                        let out = crate::format_bar::show_markdown_editor(
-                            ui,
-                            egui::Id::new(("manager-text", note.id, index)),
-                            index,
-                            &mut text,
-                            ink,
-                            rows,
-                            min_size,
-                            hint,
-                            !locked,
-                            Margin::symmetric(0, 4),
-                        );
-                        if out.changed {
-                            parts[index] = BodyPart::Text(text.clone());
-                            changed = true;
-                        }
-                        if let Some(selection) = out.selection {
-                            live_selection = Some(selection);
-                        }
-                        if out.focused {
-                            focused = true;
-                            if !locked
-                                && index > 0
-                                && out.visible_cursor == 0
-                                && ui.input(|input| input.key_pressed(egui::Key::Backspace))
-                            {
-                                if let BodyPart::Image { id, .. } = parts[index - 1] {
-                                    delete_id = Some(id);
-                                }
-                            }
-                        }
-                    }
-                    BodyPart::Image { id, .. } => {
-                        let id = *id;
-                        if !state.textures.contains_key(&id)
-                            && !state.image_loads.contains_key(&id)
-                            && !state.image_failed.contains(&id)
-                        {
-                            if let Some(att) = attachments.iter().find(|att| att.id == id) {
-                                let path = store.attachment_absolute_path(att);
-                                let (tx, rx) = mpsc::channel();
-                                state.image_loads.insert(id, rx);
-                                std::thread::spawn(move || {
-                                    let decoded = std::fs::read(&path)
-                                        .ok()
-                                        .and_then(|bytes| decode_preview(&bytes, 960));
-                                    let _ = tx.send(decoded);
-                                });
-                                ctx.request_repaint_after(Duration::from_millis(50));
-                            } else {
-                                state.image_failed.insert(id);
-                            }
-                        }
-                        ui.horizontal(|ui| {
-                            if let Some(tex) = state.textures.get(&id).cloned() {
-                                let image = ui
-                                    .add(
-                                        egui::Image::new(egui::load::SizedTexture::from_handle(
-                                            &tex,
-                                        ))
-                                        .max_width(thumbnail_max_size(ui.available_width()).x)
-                                        .max_height(thumbnail_max_size(ui.available_width()).y)
-                                        .corner_radius(CornerRadius::same(8))
-                                        .sense(Sense::click()),
-                                    )
-                                    .on_hover_text(tr("单击查看原图", "Click to view full size"));
-                                if image.clicked() {
-                                    state.preview.open(id);
-                                }
-                            } else if state.image_failed.contains(&id) {
-                                ui.label(
-                                    RichText::new(tr("无法显示这张图片", "Can't display this image"))
-                                        .color(palette().danger)
-                                        .size(13.0),
-                                );
-                            } else {
-                                ui.label(RichText::new(tr("正在载入图片", "Loading image")).color(ink).size(13.0));
-                            }
-                        });
-                    }
-                }
-            }
-        });
-
-    if locked {
-        delete_id = None;
-        changed = false;
-    }
-    if let Some(id) = delete_id {
-        state.image_loads.remove(&id);
-        state.image_failed.remove(&id);
-        if state.preview.image == Some(id) {
-            state.preview.close();
-        }
-        remove_image_markdown(&mut state.edit_body, id);
-        changed = true;
-    } else if changed {
-        state.edit_body = parts_to_body(&parts);
-    }
-    if crate::sticky::ime_composing(&ctx) {
-        state.format_bar.saved = None;
-    } else if !locked {
-        if let Some(saved) = live_selection
-            .clone()
-            .or_else(|| state.format_bar.saved.clone())
-        {
-            if let Some(BodyPart::Text(text)) = parts.get_mut(saved.part_index) {
-                let card = if ui.visuals().dark_mode {
-                    palette().surface
-                } else {
-                    let (r, g, b) = paper_rgb(note.color);
-                    Color32::from_rgb(
-                        ((r as u16 + 255) / 2) as u8,
-                        ((g as u16 + 255) / 2) as u8,
-                        ((b as u16 + 250) / 2) as u8,
-                    )
-                };
-                // rustick-app/src/format_bar.rs show_format_bar
-                if crate::format_bar::show_format_bar(
-                    ui,
-                    &ctx,
-                    &mut state.format_bar,
-                    text,
-                    ink,
-                    card,
-                    live_selection,
-                ) {
-                    state.edit_body = parts_to_body(&parts);
-                    changed = true;
-                    focused = true;
-                } else if state.format_bar.saved.is_some() {
-                    focused = true;
-                }
-            }
-        } else {
-            state.format_bar.saved = None;
-        }
-    }
-    if changed {
+    let view = NoteBodyView {
+        note_id: note.id,
+        scope: "manager",
+        colors: BarColors {
+            ink,
+            card: if ui.visuals().dark_mode {
+                palette().surface
+            } else {
+                menu_card(note.color)
+            },
+        },
+        danger: palette().danger,
+        margin: Margin::symmetric(0, 4),
+        hint: Some(tr("写点什么", "Write something")),
+        locked,
+        history_shortcuts: !title.has_focus() && !search_focused,
+    };
+    // rustick-app/src/note_body.rs show_note_body
+    let body = show_note_body(ui, store, &mut state.body_ui, &view, &mut state.edit_body);
+    if body.changed {
         actions.push(AppAction::SetNoteText(
             note.id,
             state.edit_title.clone(),
             state.edit_body.clone(),
         ));
-    } else if !focused {
+    } else if !body.focused && !title_focused {
         if state.edit_title != note.title {
             state.edit_title.clone_from(&note.title);
         }
@@ -1685,440 +1471,6 @@ fn show_preview(
             state.edit_body.clone_from(&note.body);
         }
     }
-    if !locked {
-        // rustick-app/src/format_bar.rs observe_note_body
-        crate::format_bar::observe_note_body(&ctx, history_key, &state.edit_body);
-        // rustick-app/src/format_bar.rs note_body_history_texts
-        let history_bodies = crate::format_bar::note_body_history_texts(&ctx, history_key);
-        remove_forgotten_attachments(store, note.id, &state.edit_body, &history_bodies);
-    }
-}
-
-pub fn show_settings_viewport(
-    ctx: &egui::Context,
-    store: &SqliteStore,
-    state: &mut ManagerState,
-    actions: &mut Vec<AppAction>,
-) {
-    ctx.show_viewport_immediate(
-        ViewportId::from_hash_of("rustick-settings"),
-        ViewportBuilder::default()
-            .with_title(tr("Rustick 设置", "Rustick Settings"))
-            .with_inner_size([460.0, 560.0])
-            .with_min_inner_size([440.0, 500.0]),
-        |ctx, _| {
-            crate::sticky::fix_ime_commit(ctx);
-            if ctx.input(|i| i.viewport().close_requested()) {
-                state.settings_open = false;
-            }
-            if state.settings_raise {
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
-                ctx.send_viewport_cmd(ViewportCommand::SetTheme(palette().window));
-                state.settings_raise = false;
-            }
-            let frame = egui::Frame::new().fill(palette().bg).inner_margin(20);
-            egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-                // 居中的分段切换，各段等宽，选中时文字不会跳动。
-                let tabs = [
-                    (SettingsTab::General, tr("通用", "General")),
-                    (SettingsTab::Sync, tr("同步", "Sync")),
-                    (SettingsTab::About, tr("关于", "About")),
-                ];
-                let seg = Vec2::new(76.0, 26.0);
-                let (row, _) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
-                let rail = Rect::from_center_size(
-                    row.center(),
-                    Vec2::new(seg.x * tabs.len() as f32 + 4.0, 30.0),
-                );
-                ui.painter().rect_filled(rail, 8.0, palette().hover);
-                for (index, (tab, label)) in tabs.into_iter().enumerate() {
-                    let rect = Rect::from_min_size(
-                        rail.min + Vec2::new(2.0 + seg.x * index as f32, 2.0),
-                        seg,
-                    );
-                    let resp = ui.interact(rect, ui.id().with(label), Sense::click());
-                    let selected = state.settings_tab == tab;
-                    if selected {
-                        ui.painter().rect(
-                            rect,
-                            CornerRadius::same(6),
-                            palette().surface,
-                            Stroke::new(1.0_f32, palette().border),
-                            StrokeKind::Inside,
-                        );
-                    }
-                    ui.painter().text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        label,
-                        egui::FontId::proportional(13.0),
-                        if selected { palette().ink } else { palette().muted },
-                    );
-                    if resp.clicked() && !selected {
-                        state.settings_tab = tab;
-                        state.status = None;
-                    }
-                }
-                ui.add_space(20.0);
-
-                match state.settings_tab {
-                    SettingsTab::General => {
-                        let mut font_changed = false;
-                        let mut language_changed = false;
-                        let mut theme_changed = false;
-                        let mut size_done = false;
-                        let mut line_done = false;
-                        ui.spacing_mut().interact_size.y = 28.0;
-                        egui::Grid::new("appearance_grid")
-                            .num_columns(2)
-                            .spacing([16.0, 14.0])
-                            .show(ui, |ui| {
-                                ui.label(tr("语言", "Language"));
-                                let languages =
-                                    [("", tr("跟随系统", "System")), ("zh", "中文"), ("en", "English")];
-                                let current = languages
-                                    .iter()
-                                    .find(|(id, _)| *id == state.settings.language)
-                                    .unwrap_or(&languages[0]);
-                                egui::ComboBox::from_id_salt("settings-language")
-                                    .selected_text(current.1)
-                                    .width(260.0)
-                                    .show_ui(ui, |ui| {
-                                        for (id, label) in languages {
-                                            language_changed |= ui
-                                                .selectable_value(
-                                                    &mut state.settings.language,
-                                                    id.to_string(),
-                                                    label,
-                                                )
-                                                .changed();
-                                        }
-                                    });
-                                ui.end_row();
-
-                                ui.label(tr("主题", "Theme"));
-                                ui.horizontal(|ui| {
-                                    for (id, label) in
-                                        [("light", tr("浅色", "Light")), ("dark", tr("深色", "Dark"))]
-                                    {
-                                        theme_changed |= ui
-                                            .selectable_value(
-                                                &mut state.settings.theme,
-                                                id.to_string(),
-                                                label,
-                                            )
-                                            .changed();
-                                    }
-                                });
-                                ui.end_row();
-
-                                ui.label(tr("界面字体", "Font"));
-                                let default_label = tr("系统默认", "System Default");
-                                // rustick-app/src/theme.rs ui_fonts
-                                let fonts = theme::ui_fonts();
-                                let current = fonts
-                                    .iter()
-                                    .find(|font| font.id == state.settings.font_family)
-                                    .map_or(default_label, |font| font.label());
-                                egui::ComboBox::from_id_salt("settings-font-family")
-                                    .selected_text(current)
-                                    .width(260.0)
-                                    .height(190.0)
-                                    .show_ui(ui, |ui| {
-                                        let options = fonts.iter().map(|f| (f.id.as_str(), f.label()));
-                                        for (id, label) in
-                                            std::iter::once(("", default_label)).chain(options)
-                                        {
-                                            font_changed |= ui
-                                                .selectable_value(
-                                                    &mut state.settings.font_family,
-                                                    id.to_string(),
-                                                    label,
-                                                )
-                                                .changed();
-                                        }
-                                    });
-                                ui.end_row();
-
-                                ui.label(tr("正文字号", "Note text size"));
-                                ui.spacing_mut().slider_width = 200.0;
-                                ui.visuals_mut().widgets.inactive.bg_fill = palette().border;
-                                let size = ui.add(
-                                    egui::Slider::new(
-                                        &mut state.settings.font_size,
-                                        MIN_FONT_SIZE..=MAX_FONT_SIZE,
-                                    )
-                                    .step_by(1.0)
-                                    .fixed_decimals(0)
-                                    .trailing_fill(true),
-                                );
-                                if size.changed() {
-                                    // rustick-app/src/theme.rs set_note_size
-                                    theme::set_note_size(ui.ctx(), state.settings.font_size);
-                                }
-                                // 拖动过程只预览，松手后再写库。
-                                size_done =
-                                    size.drag_stopped() || (size.changed() && !size.dragged());
-                                ui.end_row();
-
-                                ui.label(tr("行间距", "Line spacing"));
-                                ui.spacing_mut().slider_width = 200.0;
-                                ui.visuals_mut().widgets.inactive.bg_fill = palette().border;
-                                let line = ui.add(
-                                    egui::Slider::new(
-                                        &mut state.settings.line_height,
-                                        MIN_LINE_HEIGHT..=MAX_LINE_HEIGHT,
-                                    )
-                                    .step_by(0.1)
-                                    .fixed_decimals(1)
-                                    .trailing_fill(true),
-                                );
-                                if line.changed() {
-                                    // rustick-app/src/theme.rs set_note_line_height
-                                    theme::set_note_line_height(state.settings.line_height);
-                                }
-                                line_done =
-                                    line.drag_stopped() || (line.changed() && !line.dragged());
-                                ui.end_row();
-                            });
-                        ui.add_space(14.0);
-                        ui.label(
-                            RichText::new(tr(
-                                "便签正文预览：今天要做的事\nRustick 行间距 123",
-                                "Preview: things to do today\nRustick line spacing 123",
-                            ))
-                            .text_style(theme::note_text())
-                            .line_height(Some(theme::note_line_height(state.settings.font_size))),
-                        );
-                        if font_changed {
-                            // rustick-app/src/theme.rs apply
-                            theme::apply(ui.ctx(), &state.settings);
-                        }
-                        if theme_changed {
-                            // rustick-app/src/theme.rs set_theme
-                            theme::set_theme(ui.ctx(), &state.settings.theme);
-                            // 设置窗口和管理器窗口的标题栏按钮一起切换。
-                            for id in [ui.ctx().viewport_id(), ViewportId::ROOT] {
-                                ui.ctx().send_viewport_cmd_to(
-                                    id,
-                                    ViewportCommand::SetTheme(palette().window),
-                                );
-                            }
-                        }
-                        if language_changed {
-                            // rustick-app/src/app.rs handle_actions
-                            actions.push(AppAction::LanguageChanged);
-                        }
-                        if font_changed || size_done || line_done || language_changed || theme_changed {
-                            // rustick-store/src/sqlite.rs NoteStore::save_settings
-                            state.status = store
-                                .save_settings(&state.settings)
-                                .err()
-                                .map(|e| format!("{}: {e}", tr("保存失败", "Save failed")));
-                        }
-                        if let Some(status) = &state.status {
-                            ui.label(RichText::new(status).color(palette().danger));
-                        }
-                    }
-                    SettingsTab::Sync => {
-                        ui.label(
-                            RichText::new(tr(
-                                "连接自建服务器后，便签会在多台设备之间同步。窗口位置仍只保存在本机。",
-                                "Connect to your server to sync notes across devices. Window positions stay local.",
-                            ))
-                            .color(palette().muted)
-                            .size(12.5),
-                        );
-                        ui.add_space(12.0);
-
-                        let mut changed = false;
-                        egui::Grid::new("settings_grid")
-                            .num_columns(2)
-                            .spacing([12.0, 10.0])
-                            .show(ui, |ui| {
-                                ui.label(tr("服务器地址", "Server"));
-                                changed |= ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut state.settings.server_url)
-                                            .hint_text("http://127.0.0.1:8787")
-                                            .margin(Margin::symmetric(10, 6))
-                                            .desired_width(f32::INFINITY),
-                                    )
-                                    .changed();
-                                ui.end_row();
-
-                                ui.label(tr("用户名", "Username"));
-                                changed |= ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut state.settings.username)
-                                            .margin(Margin::symmetric(10, 6))
-                                            .desired_width(f32::INFINITY),
-                                    )
-                                    .changed();
-                                ui.end_row();
-
-                                ui.label(tr("密码", "Password"));
-                                changed |= ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut state.settings.password)
-                                            .password(true)
-                                            .margin(Margin::symmetric(10, 6))
-                                            .desired_width(f32::INFINITY),
-                                    )
-                                    .changed();
-                                ui.end_row();
-
-                                ui.label(tr("设备 ID", "Device ID"));
-                                ui.label(
-                                    RichText::new(state.settings.device_id.to_string())
-                                        .color(palette().muted)
-                                        .size(12.0),
-                                );
-                                ui.end_row();
-                            });
-                        if changed {
-                            state.settings_dirty = true;
-                            state.status = None;
-                        }
-
-                        ui.add_space(10.0);
-                        let status_text = if state.sync_busy {
-                            tr("正在同步…", "Syncing…").to_string()
-                        } else if state.sync_connected {
-                            tr("已连接", "Connected").to_string()
-                        } else {
-                            tr("未连接", "Not connected").to_string()
-                        };
-                        ui.label(RichText::new(status_text).color(palette().muted).size(12.5));
-                        if state.sync_connected {
-                            let live_text = if state.sync_live {
-                                tr("长连接在线", "Live connection online")
-                            } else {
-                                tr("长连接重连中", "Live connection reconnecting")
-                            };
-                            ui.label(RichText::new(live_text).color(palette().muted).size(12.0));
-                        }
-                        if let Some(last) = state.last_sync_at {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} {}",
-                                    tr("上次同步", "Last sync"),
-                                    last.format("%Y-%m-%d %H:%M:%S")
-                                ))
-                                .color(palette().muted)
-                                .size(12.0),
-                            );
-                        }
-
-                        ui.add_space(12.0);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(
-                                    state.settings_dirty,
-                                    egui::Button::new(tr("保存设置", "Save")).min_size(Vec2::new(88.0, 28.0)),
-                                )
-                                .clicked()
-                            {
-                                match store.save_settings(&state.settings) {
-                                    Ok(()) => {
-                                        state.settings_dirty = false;
-                                        state.status = Some(tr("设置已保存", "Settings saved").into());
-                                    }
-                                    Err(e) => state.status = Some(format!("{}: {e}", tr("保存失败", "Save failed"))),
-                                }
-                            }
-                            if ui
-                                .add_enabled(
-                                    !state.sync_busy,
-                                    egui::Button::new(tr("注册", "Register")).min_size(Vec2::new(72.0, 28.0)),
-                                )
-                                .clicked()
-                            {
-                                actions.push(AppAction::RegisterSync);
-                            }
-                            if ui
-                                .add_enabled(
-                                    !state.sync_busy,
-                                    egui::Button::new(tr("连接", "Connect")).min_size(Vec2::new(72.0, 28.0)),
-                                )
-                                .clicked()
-                            {
-                                actions.push(AppAction::ConnectSync);
-                            }
-                            if ui
-                                .add_enabled(
-                                    !state.sync_busy && state.sync_connected,
-                                    egui::Button::new(tr("立即同步", "Sync now")).min_size(Vec2::new(88.0, 28.0)),
-                                )
-                                .clicked()
-                            {
-                                actions.push(AppAction::SyncNow);
-                            }
-                            if ui
-                                .add_enabled(
-                                    !state.sync_busy && state.sync_connected,
-                                    egui::Button::new(tr("断开", "Disconnect")).min_size(Vec2::new(72.0, 28.0)),
-                                )
-                                .clicked()
-                            {
-                                actions.push(AppAction::DisconnectSync);
-                            }
-                        });
-                        if let Some(status) = &state.status {
-                            ui.add_space(8.0);
-                            ui.label(RichText::new(status).color(palette().muted));
-                        }
-                    }
-                    SettingsTab::About => {
-                        let icon = state.about_icon.get_or_insert_with(|| {
-                            // rustick-app/src/tray.rs app_icon_rgba
-                            let (rgba, width, height) = crate::tray::app_icon_rgba();
-                            let size = [width as usize, height as usize];
-                            ui.ctx().load_texture(
-                                "about-icon",
-                                egui::ColorImage::from_rgba_unmultiplied(size, &rgba),
-                                // 原图远大于显示尺寸，不用 mipmap 缩小后边缘会有锯齿。
-                                egui::TextureOptions {
-                                    mipmap_mode: Some(egui::TextureFilter::Linear),
-                                    ..egui::TextureOptions::LINEAR
-                                },
-                            )
-                        });
-                        ui.vertical_centered(|ui| {
-                            ui.spacing_mut().item_spacing.y = 6.0;
-                            ui.add_space(8.0);
-                            ui.image((icon.id(), Vec2::splat(96.0)));
-                            ui.add_space(4.0);
-                            ui.label(RichText::new("Rustick").font(theme::bold(20.0)));
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} {}",
-                                    tr("版本", "Version"),
-                                    env!("CARGO_PKG_VERSION")
-                                ))
-                                .color(palette().muted)
-                                .size(12.5),
-                            );
-                            ui.add_space(10.0);
-                            ui.label(
-                                RichText::new(tr(
-                                    "本地保存的桌面便签，支持 Markdown 与图片",
-                                    "Local-first desktop notes with Markdown and images",
-                                ))
-                                .size(13.0),
-                            );
-                            ui.label(
-                                RichText::new(tr("MIT 许可证", "MIT License"))
-                                    .color(palette().muted)
-                                    .size(12.0),
-                            );
-                        });
-                    }
-                }
-            });
-        },
-    );
 }
 
 #[cfg(test)]
@@ -2135,7 +1487,7 @@ mod tests {
         let mut actions = Vec::new();
         let mut note = Note::new("会议");
         note.body = "初稿".into();
-        let edit_id = egui::Id::new(("manager-text", note.id, 0usize));
+        let edit_id = egui::Id::new(("manager", "text", note.id, 0usize));
         for round in 0..4 {
             if round == 2 {
                 assert!(ctx.memory(|mem| mem.has_focus(edit_id)));
