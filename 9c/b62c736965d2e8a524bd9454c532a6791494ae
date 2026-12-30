@@ -1,0 +1,25 @@
+crates/rustick-app/src/format_bar.rs
+  s_76b62d883cc062::t_7dc0e941871ae3 174,176-181
+  s_76b62d883cc062::t_35882b110fa7ae 262
+  s_76b62d883cc062::t_777e169f80f156 255-261,263-291
+  s_76b62d883cc062::t_9a126e0340eedc 1123-1132,1141,1143,1169-1225
+  s_76b62d883cc062::t_8b5c348cd0da34 1226-1227,1289-1294,1337,1344,1372,1394
+  s_76b62d883cc062::t_cf656050f1dd64 528,547,1338-1343,1345-1371,1373-1393,1395-1401
+  s_76b62d883cc062::t_9d9cbabc1f4b9e 130-134,396-397,401-403,407-415,419-427,431-439,443-445,492-496,502,524-527,543-546,557,653-656,964-965
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "9cb62c736965d2e8a524bd9454c532a6791494ae",
+  "prompts": {},
+  "sessions": {
+    "s_76b62d883cc062": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "bdbc2cae-819c-44ed-9ae3-b5ff7054afde",
+        "model": "grok-4.7"
+      },
+      "human_author": "duhaifeng <duhaifeng@jd.com>"
+    }
+  }
+}
