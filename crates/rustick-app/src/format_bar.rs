@@ -127,9 +127,11 @@ pub fn show_markdown_editor(ui: &mut Ui, source: &mut String, editor: MdEditor) 
                     *source = next;
                     changed = true;
                     if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), edit_id) {
-                        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
-                            egui::text::CCursor::new(new_cursor),
-                        )));
+                        state
+                            .cursor
+                            .set_char_range(Some(egui::text::CCursorRange::one(
+                                egui::text::CCursor::new(new_cursor),
+                            )));
                         egui::TextEdit::store_state(ui.ctx(), edit_id, state);
                     }
                 }
@@ -169,8 +171,14 @@ pub fn show_markdown_editor(ui: &mut Ui, source: &mut String, editor: MdEditor) 
         visuals.selection.bg_fill = ink.gamma_multiply(0.10);
         visuals.selection.stroke = egui::Stroke::new(1.0_f32, ink.gamma_multiply(0.45));
     }
-    let output = edit.layouter(&mut layouter).show(ui);
+    let mut output = edit.layouter(&mut layouter).show(ui);
     ui.visuals_mut().selection = previous_selection;
+    if interactive && output.response.double_clicked() {
+        // rustick-app/src/format_bar.rs clamp_double_click_selection_to_row
+        if let Some(range) = clamp_double_click_selection_to_row(ui, edit_id, &output) {
+            output.cursor_range = Some(range);
+        }
+    }
     if output.response.changed() && visible != parsed.visible {
         *source = md::replace_visible(source, &visible);
         changed = true;
@@ -242,6 +250,43 @@ pub fn show_markdown_editor(ui: &mut Ui, source: &mut String, editor: MdEditor) 
         visible_cursor,
         selection,
     }
+}
+
+/// egui 只把 ASCII 字母数字当成单词，汉字和换行会连成一片。双击后把选区收回到点击所在的那一行。
+fn clamp_double_click_selection_to_row(
+    ui: &Ui,
+    edit_id: Id,
+    output: &egui::text_edit::TextEditOutput,
+) -> Option<egui::text::CursorRange> {
+    let pointer = ui.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()))?;
+    let cursor = output.galley.cursor_from_pos(pointer - output.galley_pos);
+    let mut row_start = 0usize;
+    for (index, row) in output.galley.rows.iter().enumerate() {
+        let row_end = row_start + row.char_count_excluding_newline();
+        if index == cursor.rcursor.row {
+            let range = output.cursor_range?;
+            let sorted = range.as_sorted_char_range();
+            let start = sorted.start.max(row_start);
+            let end = sorted.end.min(row_end);
+            if start == sorted.start && end == sorted.end {
+                return None;
+            }
+            let clamped = egui::text::CCursorRange::two(
+                egui::text::CCursor::new(start),
+                egui::text::CCursor::new(end),
+            );
+            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), edit_id) {
+                state.cursor.set_char_range(Some(clamped));
+                egui::TextEdit::store_state(ui.ctx(), edit_id, state);
+            }
+            return Some(egui::text::CursorRange {
+                primary: output.galley.from_ccursor(clamped.primary),
+                secondary: output.galley.from_ccursor(clamped.secondary),
+            });
+        }
+        row_start += row.char_count_including_newline();
+    }
+    None
 }
 
 fn apply_shortcuts(
@@ -348,27 +393,56 @@ pub fn show_format_bar(
                         let bullets = style.list == md::ListKind::Bullet;
                         let numbers = matches!(style.list, md::ListKind::Number(_));
                         let todo = matches!(style.list, md::ListKind::Todo { .. });
-                        if icon_button(ui, ICON_BOLD, ink, style.bold, tr("加粗", "Bold")).clicked() {
+                        if icon_button(ui, ICON_BOLD, ink, style.bold, tr("加粗", "Bold")).clicked()
+                        {
                             *source = md::toggle_bold(source, saved.start, saved.end);
                             changed = true;
                         }
-                        if icon_button(ui, ICON_ITALIC, ink, style.italic, tr("倾斜", "Italic")).clicked() {
+                        if icon_button(ui, ICON_ITALIC, ink, style.italic, tr("倾斜", "Italic"))
+                            .clicked()
+                        {
                             *source = md::toggle_italic(source, saved.start, saved.end);
                             changed = true;
                         }
-                        if icon_button(ui, ICON_STRIKE, ink, style.strike, tr("删除线", "Strikethrough")).clicked() {
+                        if icon_button(
+                            ui,
+                            ICON_STRIKE,
+                            ink,
+                            style.strike,
+                            tr("删除线", "Strikethrough"),
+                        )
+                        .clicked()
+                        {
                             *source = md::toggle_strike(source, saved.start, saved.end);
                             changed = true;
                         }
-                        if icon_button(ui, ICON_BULLETS, ink, bullets, tr("无序列表", "Bulleted list")).clicked() {
+                        if icon_button(
+                            ui,
+                            ICON_BULLETS,
+                            ink,
+                            bullets,
+                            tr("无序列表", "Bulleted list"),
+                        )
+                        .clicked()
+                        {
                             *source = md::toggle_unordered(source, saved.start, saved.end);
                             changed = true;
                         }
-                        if icon_button(ui, ICON_NUMBERS, ink, numbers, tr("有序列表", "Numbered list")).clicked() {
+                        if icon_button(
+                            ui,
+                            ICON_NUMBERS,
+                            ink,
+                            numbers,
+                            tr("有序列表", "Numbered list"),
+                        )
+                        .clicked()
+                        {
                             *source = md::toggle_ordered(source, saved.start, saved.end);
                             changed = true;
                         }
-                        if icon_button(ui, ICON_TODO, ink, todo, tr("待办列表", "Todo list")).clicked() {
+                        if icon_button(ui, ICON_TODO, ink, todo, tr("待办列表", "Todo list"))
+                            .clicked()
+                        {
                             *source = md::toggle_todo(source, saved.start, saved.end);
                             changed = true;
                         }
@@ -415,22 +489,17 @@ pub fn show_format_bar(
 
 fn restore_selection(ctx: &egui::Context, saved: &SavedSelection) {
     if let Some(mut edit) = egui::TextEdit::load_state(ctx, saved.edit_id) {
-        edit.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-            egui::text::CCursor::new(saved.start),
-            egui::text::CCursor::new(saved.end),
-        )));
+        edit.cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(saved.start),
+                egui::text::CCursor::new(saved.end),
+            )));
         egui::TextEdit::store_state(ctx, saved.edit_id, edit);
     }
     ctx.memory_mut(|mem| mem.request_focus(saved.edit_id));
 }
 
-fn icon_button(
-    ui: &mut Ui,
-    icon: &str,
-    ink: Color32,
-    active: bool,
-    tip: &str,
-) -> egui::Response {
+fn icon_button(ui: &mut Ui, icon: &str, ink: Color32, active: bool, tip: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
     if active || resp.hovered() {
         ui.painter().rect_filled(
@@ -452,8 +521,11 @@ fn icon_button(
 fn color_button(ui: &mut Ui) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(32.0, 28.0), Sense::click());
     if resp.hovered() {
-        ui.painter()
-            .rect_filled(rect.shrink(1.0), CornerRadius::same(7), Color32::from_black_alpha(16));
+        ui.painter().rect_filled(
+            rect.shrink(1.0),
+            CornerRadius::same(7),
+            Color32::from_black_alpha(16),
+        );
     }
     ui.painter().text(
         rect.center(),
@@ -468,8 +540,11 @@ fn color_button(ui: &mut Ui) -> egui::Response {
 fn background_button(ui: &mut Ui, ink: Color32, color: Option<[u8; 3]>) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(32.0, 28.0), Sense::click());
     if resp.hovered() {
-        ui.painter()
-            .rect_filled(rect.shrink(1.0), CornerRadius::same(7), Color32::from_black_alpha(16));
+        ui.painter().rect_filled(
+            rect.shrink(1.0),
+            CornerRadius::same(7),
+            Color32::from_black_alpha(16),
+        );
     }
     let mark = Rect::from_center_size(rect.center(), Vec2::new(16.0, 16.0));
     let fill = color
@@ -479,8 +554,7 @@ fn background_button(ui: &mut Ui, ink: Color32, color: Option<[u8; 3]>) -> egui:
             PRESET_BACKGROUNDS[0][1],
             PRESET_BACKGROUNDS[0][2],
         ));
-    ui.painter()
-        .rect_filled(mark, CornerRadius::same(3), fill);
+    ui.painter().rect_filled(mark, CornerRadius::same(3), fill);
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -576,7 +650,10 @@ fn show_color_menu(
                                                 rect.center() + Vec2::new(-5.0, 5.0),
                                                 rect.center() + Vec2::new(5.0, -5.0),
                                             ],
-                                            Stroke::new(1.4_f32, Color32::from_rgb(0xC9, 0x3A, 0x2E)),
+                                            Stroke::new(
+                                                1.4_f32,
+                                                Color32::from_rgb(0xC9, 0x3A, 0x2E),
+                                            ),
                                         );
                                         resp.on_hover_text(tr("无背景色", "No background"))
                                     }
@@ -884,7 +961,8 @@ mod tests {
                         glyph.uv_rect.size,
                     );
                     let text = &galley.rows[0].glyphs[2];
-                    text_pos = origin + text.pos.to_vec2() + egui::vec2(text.advance_width * 0.5, -4.0);
+                    text_pos =
+                        origin + text.pos.to_vec2() + egui::vec2(text.advance_width * 0.5, -4.0);
                 });
             },
         );
@@ -1043,6 +1121,16 @@ mod tests {
         source: &mut String,
         events: Vec<egui::Event>,
     ) -> super::MdEditorOut {
+        run_editor_frame(ctx, edit_id, source, None, events)
+    }
+
+    fn run_editor_frame(
+        ctx: &egui::Context,
+        edit_id: egui::Id,
+        source: &mut String,
+        time: Option<f64>,
+        events: Vec<egui::Event>,
+    ) -> super::MdEditorOut {
         let mut out = None;
         let _ = ctx.run(
             egui::RawInput {
@@ -1050,7 +1138,9 @@ mod tests {
                     egui::Pos2::ZERO,
                     egui::vec2(400.0, 200.0),
                 )),
+                time,
                 events,
+                focused: true,
                 ..Default::default()
             },
             |ctx| {
@@ -1074,6 +1164,65 @@ mod tests {
             },
         );
         out.expect("editor output")
+    }
+
+    fn pointer_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn double_click_editor(
+        ctx: &egui::Context,
+        edit_id: egui::Id,
+        source: &mut String,
+        pos: egui::Pos2,
+    ) -> super::MdEditorOut {
+        ctx.memory_mut(|mem| mem.request_focus(edit_id));
+        run_editor_frame(ctx, edit_id, source, Some(0.0), vec![]);
+        run_editor_frame(
+            ctx,
+            edit_id,
+            source,
+            Some(0.05),
+            vec![egui::Event::PointerMoved(pos), pointer_button(pos, true)],
+        );
+        run_editor_frame(
+            ctx,
+            edit_id,
+            source,
+            Some(0.08),
+            vec![pointer_button(pos, false)],
+        );
+        run_editor_frame(
+            ctx,
+            edit_id,
+            source,
+            Some(0.12),
+            vec![pointer_button(pos, true)],
+        );
+        run_editor_frame(
+            ctx,
+            edit_id,
+            source,
+            Some(0.15),
+            vec![pointer_button(pos, false)],
+        )
+    }
+
+    fn selected_visible_text(source: &str, out: &super::MdEditorOut) -> String {
+        let selection = out
+            .selection
+            .as_ref()
+            .expect("double click should select text");
+        crate::md::visible_text(source)
+            .chars()
+            .skip(selection.start)
+            .take(selection.end.saturating_sub(selection.start))
+            .collect()
     }
 
     #[test]
@@ -1137,10 +1286,12 @@ mod tests {
         ctx.memory_mut(|mem| mem.request_focus(edit_id));
         run_ime_editor(&ctx, edit_id, &mut source, vec![]);
         if let Some(mut state) = egui::TextEdit::load_state(&ctx, edit_id) {
-            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                egui::text::CCursor::new(0),
-                egui::text::CCursor::new(5),
-            )));
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(5),
+                )));
             egui::TextEdit::store_state(&ctx, edit_id, state);
         }
         let out = run_ime_editor(&ctx, edit_id, &mut source, vec![]);
@@ -1181,6 +1332,71 @@ mod tests {
             ],
         );
         assert_eq!(source, "你好");
+    }
+
+    #[test]
+    fn double_click_chinese_selection_stays_on_one_line() {
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let edit_id = egui::Id::new("double-click-chinese-line");
+        let mut source = "第一行中文内容\n第二行也是中文\n第三行继续写".to_string();
+        // 点在第一行汉字上。CentralPanel 和输入框各有边距，这个位置落在正文开头附近。
+        let out = double_click_editor(&ctx, edit_id, &mut source, egui::pos2(36.0, 28.0));
+        let selected = selected_visible_text(&source, &out);
+        assert!(
+            !selected.contains('\n'),
+            "chinese double-click spanned lines: {selected:?}"
+        );
+        assert!(
+            !selected.contains('第') || selected.chars().filter(|ch| *ch == '第').count() == 1,
+            "chinese double-click selected more than the current line: {selected:?}"
+        );
+        assert!(
+            selected.contains('一') || selected.contains('行') || selected.contains('中'),
+            "click missed the first chinese line: {selected:?}"
+        );
+        assert!(
+            !selected.contains('二') && !selected.contains('三'),
+            "chinese double-click leaked into later lines: {selected:?}"
+        );
+    }
+
+    #[test]
+    fn double_click_wrapped_chinese_selection_stays_on_one_row() {
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let edit_id = egui::Id::new("double-click-chinese-wrap");
+        let mut source =
+            "这是一段没有换行但会在窄便签里自动折行的中文内容用来确认双击不会跨到下一行去"
+                .to_string();
+        let out = double_click_editor(&ctx, edit_id, &mut source, egui::pos2(36.0, 28.0));
+        let selected = selected_visible_text(&source, &out);
+        assert!(
+            selected.chars().count() < source.chars().count(),
+            "wrapped chinese double-click selected the whole paragraph: {selected:?}"
+        );
+        assert!(
+            selected.contains('这') || selected.contains('是') || selected.contains('一'),
+            "click missed the first wrapped chinese row: {selected:?}"
+        );
+        assert!(
+            !selected.contains('去'),
+            "wrapped chinese double-click reached the last row: {selected:?}"
+        );
+    }
+
+    #[test]
+    fn double_click_english_still_selects_the_word() {
+        let ctx = egui::Context::default();
+        crate::theme::setup(&ctx);
+        let edit_id = egui::Id::new("double-click-english-word");
+        let mut source = "hello world\nnext line".to_string();
+        let out = double_click_editor(&ctx, edit_id, &mut source, egui::pos2(36.0, 28.0));
+        let selected = selected_visible_text(&source, &out);
+        assert_eq!(
+            selected, "hello",
+            "english double-click should still select the word"
+        );
     }
 
     #[test]
