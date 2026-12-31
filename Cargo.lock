@@ -3829,7 +3829,7 @@ dependencies = [
 
 [[package]]
 name = "rustick-app"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "chrono",
  "eframe",
@@ -3856,7 +3856,7 @@ dependencies = [
 
 [[package]]
 name = "rustick-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -3867,7 +3867,7 @@ dependencies = [
 
 [[package]]
 name = "rustick-server"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "argon2",
  "axum",
@@ -3889,7 +3889,7 @@ dependencies = [
 
 [[package]]
 name = "rustick-store"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "aes-gcm",
  "chrono",
@@ -3909,7 +3909,7 @@ dependencies = [
 
 [[package]]
 name = "rustick-sync"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "chrono",
  "hex",
